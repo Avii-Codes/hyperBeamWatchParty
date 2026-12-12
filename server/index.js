@@ -6,8 +6,9 @@ import { fileURLToPath } from 'url';
 import { dirname, join } from 'path';
 import { existsSync } from 'fs';
 import { createHash, randomBytes } from 'crypto';
+import { Readable } from 'stream';
 import 'dotenv/config';
-import { searchYouTube, getSuggestions, fetchVideoTitle, extractPlaylistId, fetchYouTubePlaylist } from './ytSearch.js';
+import { searchYouTube, getSuggestions, fetchVideoTitle, extractPlaylistId, fetchYouTubePlaylist, getAudioStreamInfo } from './ytSearch.js';
 import { extractSpotifyInfo, resolveSpotifyToYouTube, resolveSpotifyTracksBatch } from './spotify.js';
 import { isCommandOrAiTrigger, handleAiCommand } from './aiAgent.js';
 
@@ -1034,6 +1035,56 @@ app.post('/api/rooms/:id/playback-mode', (req, res) => {
     playbackMode: room.playbackMode,
     nowPlaying: buildNowPlaying(room),
   });
+});
+
+// GET /api/audio/:videoId — Pure audio-only proxy stream (Range-capable, zero video bytes)
+app.get('/api/audio/:videoId', async (req, res) => {
+  const videoId = req.params.videoId;
+  if (!/^[a-zA-Z0-9_-]{11}$/.test(videoId)) {
+    return res.status(400).json({ error: 'Invalid video ID.' });
+  }
+
+  try {
+    const info = await getAudioStreamInfo(videoId);
+    if (!info || !info.url) {
+      return res.status(502).json({ error: 'Audio stream unavailable.' });
+    }
+
+    const upstreamHeaders = {
+      'User-Agent': 'com.google.android.apps.youtube.vr.oculus/1.56.21 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',
+    };
+    if (req.headers.range) {
+      upstreamHeaders.Range = req.headers.range;
+    }
+
+    const upstream = await fetch(info.url, { headers: upstreamHeaders });
+    if (!upstream.ok && upstream.status !== 206) {
+      return res.status(502).json({ error: `Upstream audio returned ${upstream.status}` });
+    }
+
+    res.status(upstream.status);
+    res.setHeader('Content-Type', upstream.headers.get('content-type') || info.mimeType || 'audio/mp4');
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Cache-Control', 'public, max-age=1800');
+
+    const contentLength = upstream.headers.get('content-length');
+    if (contentLength) res.setHeader('Content-Length', contentLength);
+    const contentRange = upstream.headers.get('content-range');
+    if (contentRange) res.setHeader('Content-Range', contentRange);
+
+    if (!upstream.body) return res.end();
+
+    const nodeStream = Readable.fromWeb(upstream.body);
+    req.on('close', () => {
+      nodeStream.destroy();
+    });
+    nodeStream.pipe(res);
+  } catch (err) {
+    console.warn('[API] /api/audio error:', err.message);
+    if (!res.headersSent) {
+      res.status(502).json({ error: 'Audio stream failed.' });
+    }
+  }
 });
 
 // GET /api/yt/search?q=... — Free YouTube video search

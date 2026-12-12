@@ -1875,10 +1875,12 @@ async function initRoom(roomId) {
 
       const targetYt = currentRoom?.ytState || { videoId: '4xDzrJKXOOY', time: 0, isPlaying: false };
       updatePlayPauseIcon(targetYt.isPlaying);
-      if (!ytPlayer) {
-        setupYouTubePlayer(targetYt.videoId, targetYt.time, targetYt.isPlaying);
-      } else {
-        loadYtVideo(targetYt.videoId, targetYt.time, targetYt.isPlaying);
+      if (!isUsingNativeAudio()) {
+        if (!ytPlayer) {
+          setupYouTubePlayer(targetYt.videoId, targetYt.time, targetYt.isPlaying);
+        } else {
+          loadYtVideo(targetYt.videoId, targetYt.time, targetYt.isPlaying);
+        }
       }
     } else if (source === 'hyperbeam') {
       drawer?.classList.add('hidden');
@@ -2104,10 +2106,118 @@ async function initRoom(roomId) {
     if (eqEl) eqEl.classList.toggle('playing', isPlaying);
   }
 
+  let audioFallbackToYt = false;
+
+  function getNativeAudioEl() {
+    return document.getElementById('wb-audio-player');
+  }
+
+  function isUsingNativeAudio() {
+    return currentRoom?.source === 'youtube' && currentRoom?.playbackMode === 'audio' && !audioFallbackToYt;
+  }
+
+  function loadNativeAudio(videoId, startSeconds = 0, play = false, directAudioUrl = null) {
+    const audioEl = getNativeAudioEl();
+    if (!audioEl) return;
+    const targetSrc = directAudioUrl || (videoId ? `/api/audio/${encodeURIComponent(videoId)}` : '');
+    if (!targetSrc) return;
+
+    const absTarget = targetSrc.startsWith('http') ? targetSrc : `${location.origin}${targetSrc}`;
+    if (audioEl.src !== absTarget) {
+      audioEl.src = targetSrc;
+      audioEl.load();
+    }
+
+    const applyStartAndPlay = () => {
+      try {
+        if (typeof startSeconds === 'number' && startSeconds > 0 && isFinite(startSeconds)) {
+          audioEl.currentTime = startSeconds;
+        }
+      } catch {}
+      if (play) {
+        audioEl.play().catch(() => {});
+      } else {
+        audioEl.pause();
+      }
+    };
+
+    if (audioEl.readyState >= 1) {
+      applyStartAndPlay();
+    } else {
+      audioEl.addEventListener('loadedmetadata', applyStartAndPlay, { once: true });
+    }
+    updateMediaSession();
+  }
+
+  function stopNativeAudio() {
+    const audioEl = getNativeAudioEl();
+    if (!audioEl) return;
+    try {
+      audioEl.pause();
+      audioEl.removeAttribute('src');
+      audioEl.load();
+    } catch {}
+  }
+
+  function initNativeAudioListeners() {
+    const audioEl = getNativeAudioEl();
+    if (!audioEl || audioEl.dataset.wired) return;
+    audioEl.dataset.wired = '1';
+
+    audioEl.addEventListener('timeupdate', () => {
+      if (!isUsingNativeAudio()) return;
+      const cur = audioEl.currentTime || 0;
+      const dur = isFinite(audioEl.duration) ? audioEl.duration : 0;
+      const seekBar = document.getElementById('audio-seek-bar');
+      const curLbl = document.getElementById('audio-time-cur');
+      const durLbl = document.getElementById('audio-time-dur');
+      if (curLbl) curLbl.textContent = formatDuration(cur);
+      if (durLbl) durLbl.textContent = dur > 0 ? formatDuration(dur) : 'Live';
+      if (seekBar && dur > 0) {
+        seekBar.value = String(Math.min(100, Math.max(0, (cur / dur) * 100)));
+      }
+    });
+
+    audioEl.addEventListener('play', () => {
+      if (!isUsingNativeAudio()) return;
+      updatePlayPauseIcon(true);
+      updateMediaSession();
+      if (!isApplyingRemoteSync) roomSocket?.ytAction('play', { time: audioEl.currentTime || 0 });
+    });
+
+    audioEl.addEventListener('pause', () => {
+      if (!isUsingNativeAudio() || audioEl.ended) return;
+      if (document.hidden || (Date.now() - lastHiddenAt < 2500)) return;
+      updatePlayPauseIcon(false);
+      if (!isApplyingRemoteSync) roomSocket?.ytAction('pause', { time: audioEl.currentTime || 0 });
+    });
+
+    audioEl.addEventListener('ended', () => {
+      if (!isUsingNativeAudio()) return;
+      updatePlayPauseIcon(false);
+      if (currentRoom?.queue && currentRoom.queue.length > 0) {
+        roomSocket?.ytAction('queue_play_next');
+      }
+    });
+
+    audioEl.addEventListener('error', () => {
+      if (!isUsingNativeAudio()) return;
+      console.warn('[Audio] Pure audio stream unavailable, falling back to hidden YouTube player.');
+      audioFallbackToYt = true;
+      const yt = currentRoom?.ytState || {};
+      if (yt.videoId) {
+        if (!ytPlayer) setupYouTubePlayer(yt.videoId, yt.time || 0, Boolean(yt.isPlaying));
+        else loadYtVideo(yt.videoId, yt.time || 0, Boolean(yt.isPlaying));
+      }
+    });
+  }
+
   function applyPlaybackMode(mode) {
+    const prevMode = currentRoom?.playbackMode || 'video';
     const cleanMode = mode === 'audio' ? 'audio' : 'video';
     if (currentRoom) currentRoom.playbackMode = cleanMode;
 
+    initNativeAudioListeners();
     const ytContainer = document.getElementById('yt-player-container');
     const audioStage = document.getElementById('audio-player-stage');
     const toggleBtn = document.getElementById('btn-playback-mode');
@@ -2117,12 +2227,36 @@ async function initRoom(roomId) {
       if (cleanMode === 'audio') {
         ytContainer?.classList.add('yt-audio-hidden');
         audioStage?.classList.remove('hidden');
+
+        // Hand off from YT IFrame to pure <audio> stream so zero video bytes download
+        if (prevMode !== 'audio' || !getNativeAudioEl()?.src) {
+          audioFallbackToYt = false;
+          const yt = currentRoom?.ytState || {};
+          const startAt = (ytPlayer?.getCurrentTime && ytPlayerReady) ? (ytPlayer.getCurrentTime() || yt.time || 0) : (yt.time || 0);
+          const wasPlaying = (ytPlayer?.getPlayerState && ytPlayerReady) ? (ytPlayer.getPlayerState() === 1) : Boolean(yt.isPlaying);
+          try { ytPlayer?.stopVideo?.(); } catch {}
+          isApplyingRemoteSync = true;
+          loadNativeAudio(yt.videoId, startAt, wasPlaying, yt.audioUrl);
+          setTimeout(() => { isApplyingRemoteSync = false; }, 1000);
+        }
         updateAudioStageUi();
       } else {
         ytContainer?.classList.remove('yt-audio-hidden');
         audioStage?.classList.add('hidden');
+
+        if (prevMode === 'audio') {
+          const audioEl = getNativeAudioEl();
+          const curT = audioEl?.currentTime || currentRoom?.ytState?.time || 0;
+          const wasPlaying = audioEl ? !audioEl.paused : Boolean(currentRoom?.ytState?.isPlaying);
+          stopNativeAudio();
+          audioFallbackToYt = false;
+          const vid = currentRoom?.ytState?.videoId || '4xDzrJKXOOY';
+          if (!ytPlayer) setupYouTubePlayer(vid, curT, wasPlaying);
+          else loadYtVideo(vid, curT, wasPlaying);
+        }
       }
     } else {
+      stopNativeAudio();
       ytContainer?.classList.remove('yt-audio-hidden');
       audioStage?.classList.add('hidden');
     }
@@ -2146,6 +2280,17 @@ async function initRoom(roomId) {
 
   const audioSeekEl = document.getElementById('audio-seek-bar');
   audioSeekEl?.addEventListener('input', () => {
+    if (isUsingNativeAudio()) {
+      const audioEl = getNativeAudioEl();
+      const dur = isFinite(audioEl?.duration) ? audioEl.duration : 0;
+      if (dur > 0) {
+        const targetSec = (parseFloat(audioSeekEl.value) / 100) * dur;
+        const isPlaying = !audioEl.paused;
+        audioEl.currentTime = targetSec;
+        roomSocket?.ytAction('seek', { time: targetSec, wasPlaying: isPlaying });
+      }
+      return;
+    }
     if (!ytPlayer || !ytPlayer.getDuration) return;
     const dur = ytPlayer.getDuration() || 0;
     if (dur > 0) {
@@ -2257,6 +2402,23 @@ async function initRoom(roomId) {
   }
 
   function togglePlayPause() {
+    if (isUsingNativeAudio()) {
+      const audioEl = getNativeAudioEl();
+      if (!audioEl) return;
+      const curTime = audioEl.currentTime || 0;
+      if (!audioEl.paused) {
+        audioEl.pause();
+        roomSocket?.ytAction('pause', { time: curTime });
+        updatePlayPauseIcon(false);
+        showSyncHud(`<svg width="13" height="13" fill="currentColor" viewBox="0 0 24 24"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg> <span>Paused</span>`, 1800);
+      } else {
+        audioEl.play().catch(() => {});
+        roomSocket?.ytAction('play', { time: curTime });
+        updatePlayPauseIcon(true);
+        showSyncHud(`<svg width="13" height="13" fill="currentColor" viewBox="0 0 24 24"><polygon points="5 3 19 12 5 21 5 3"/></svg> <span>Played</span>`, 1800);
+      }
+      return;
+    }
     if (!ytPlayer) return;
     const playerState = ytPlayer.getPlayerState ? ytPlayer.getPlayerState() : -1;
     const curTime = ytPlayer.getCurrentTime ? ytPlayer.getCurrentTime() : 0;
@@ -2274,6 +2436,18 @@ async function initRoom(roomId) {
   }
 
   function seekRelative(deltaSeconds) {
+    if (isUsingNativeAudio()) {
+      const audioEl = getNativeAudioEl();
+      if (!audioEl) return;
+      const curTime = audioEl.currentTime || 0;
+      const duration = isFinite(audioEl.duration) ? audioEl.duration : Infinity;
+      const newTime = Math.max(0, Math.min(curTime + deltaSeconds, duration));
+      const isPlaying = !audioEl.paused;
+      audioEl.currentTime = newTime;
+      roomSocket?.ytAction('seek', { time: newTime, wasPlaying: isPlaying });
+      showSyncHud(`<svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg> <span>Seeked to <strong class="hud-time">${formatSeekTime(newTime)}</strong></span>`, 2400);
+      return;
+    }
     if (!ytPlayer) return;
     const curTime = ytPlayer.getCurrentTime ? ytPlayer.getCurrentTime() : 0;
     const duration = ytPlayer.getDuration ? ytPlayer.getDuration() : Infinity;
@@ -2500,8 +2674,67 @@ async function initRoom(roomId) {
   }
 
   function onYtSync(msg) {
-    if (!ytPlayer || !ytPlayerReady) return;
     const { action, time, videoId, wasPlaying, username } = msg;
+
+    if (isUsingNativeAudio()) {
+      const audioEl = getNativeAudioEl();
+      if (!audioEl) return;
+      isApplyingRemoteSync = true;
+
+      if (action === 'change_video') {
+        audioFallbackToYt = false;
+        if (currentRoom && currentRoom.ytState) {
+          currentRoom.ytState.videoId = videoId;
+          if (msg.title) currentRoom.ytState.title = msg.title;
+          if (msg.sourceType) currentRoom.ytState.sourceType = msg.sourceType;
+          if (msg.coverUrl !== undefined) currentRoom.ytState.coverUrl = msg.coverUrl;
+          if (msg.audioUrl !== undefined) currentRoom.ytState.audioUrl = msg.audioUrl;
+          currentRoom.ytState.isPlaying = true;
+        }
+        loadNativeAudio(videoId, 0, true, msg.audioUrl);
+        updatePlayPauseIcon(true);
+        updateAudioStageUi();
+        renderEmbeddedQueue();
+        showSyncHud(`<svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2" ry="2"/></svg> <span><strong class="hud-user">${escHtml(username)}</strong> loaded track</span>`, 2500);
+        setTimeout(() => { isApplyingRemoteSync = false; }, 1000);
+      } else if (action === 'seek') {
+        if (resumeTimer) clearTimeout(resumeTimer);
+        audioEl.pause();
+        updatePlayPauseIcon(false);
+        if (typeof time === 'number') audioEl.currentTime = time;
+        showSyncHud(`<svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg> <span><strong class="hud-user">${escHtml(username)}</strong> seeked to <strong class="hud-time">${formatDuration(time)}</strong></span>`, 2800);
+        if (wasPlaying) {
+          resumeTimer = setTimeout(() => {
+            audioEl.play().catch(() => {});
+            updatePlayPauseIcon(true);
+            setTimeout(() => { isApplyingRemoteSync = false; }, 1000);
+          }, 1200);
+        } else {
+          setTimeout(() => { isApplyingRemoteSync = false; }, 1000);
+        }
+      } else if (action === 'play') {
+        if (typeof time === 'number' && Math.abs((audioEl.currentTime || 0) - time) > 2.5) {
+          audioEl.currentTime = time;
+        }
+        audioEl.play().catch(() => {});
+        updatePlayPauseIcon(true);
+        if (currentRoom && currentRoom.ytState) currentRoom.ytState.isPlaying = true;
+        renderEmbeddedQueue();
+        setTimeout(() => { isApplyingRemoteSync = false; }, 800);
+      } else if (action === 'pause') {
+        if (typeof time === 'number' && Math.abs((audioEl.currentTime || 0) - time) > 2.0) {
+          audioEl.currentTime = time;
+        }
+        audioEl.pause();
+        updatePlayPauseIcon(false);
+        if (currentRoom && currentRoom.ytState) currentRoom.ytState.isPlaying = false;
+        renderEmbeddedQueue();
+        setTimeout(() => { isApplyingRemoteSync = false; }, 800);
+      }
+      return;
+    }
+
+    if (!ytPlayer || !ytPlayerReady) return;
 
     isApplyingRemoteSync = true;
 
@@ -2706,9 +2939,32 @@ async function initRoom(roomId) {
       },
       onYtSync,
       onSyncState: (msg) => {
-        if (!ytPlayer || !ytPlayerReady || !msg?.ytState || currentRoom?.source !== 'youtube') return;
-        isApplyingRemoteSync = true;
+        if (!msg?.ytState || currentRoom?.source !== 'youtube') return;
         const { videoId, time, isPlaying } = msg.ytState;
+        if (isUsingNativeAudio()) {
+          const audioEl = getNativeAudioEl();
+          if (!audioEl) return;
+          isApplyingRemoteSync = true;
+          if (videoId && currentRoom.ytState?.videoId !== videoId) {
+            currentRoom.ytState.videoId = videoId;
+            loadNativeAudio(videoId, time || 0, Boolean(isPlaying), msg.ytState.audioUrl);
+          } else {
+            if (typeof time === 'number' && Math.abs((audioEl.currentTime || 0) - time) > 2.0) {
+              audioEl.currentTime = time;
+            }
+            if (isPlaying) {
+              audioEl.play().catch(() => {});
+              updatePlayPauseIcon(true);
+            } else {
+              audioEl.pause();
+              updatePlayPauseIcon(false);
+            }
+          }
+          setTimeout(() => { isApplyingRemoteSync = false; }, 1200);
+          return;
+        }
+        if (!ytPlayer || !ytPlayerReady) return;
+        isApplyingRemoteSync = true;
         const curVid = ytPlayer.getVideoData?.()?.video_id;
         if (videoId && curVid && videoId !== curVid) {
           loadYtVideo(videoId, time || 0, Boolean(isPlaying));

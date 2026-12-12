@@ -299,3 +299,72 @@ export async function fetchYouTubePlaylist(playlistId, limit = 100) {
   return result;
 }
 
+/**
+ * Extracts a direct pure-audio stream URL (no video bytes!) from YouTube InnerTube.
+ * Prefers audio/mp4 (itag 140/139) for universal iOS/Android/Desktop <audio> compatibility.
+ */
+export async function getAudioStreamInfo(videoId) {
+  const cleanId = (videoId || '').trim();
+  if (!/^[a-zA-Z0-9_-]{11}$/.test(cleanId)) return null;
+
+  const cacheKey = `audio_stream:${cleanId}`;
+  const cached = getCached(cacheKey);
+  if (cached) return cached;
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8000);
+
+  try {
+    const res = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+      method: 'POST',
+      signal: controller.signal,
+      headers: {
+        'Content-Type': 'application/json',
+        'User-Agent': 'com.google.android.apps.youtube.vr.oculus/1.56.21 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',
+      },
+      body: JSON.stringify({
+        videoId: cleanId,
+        contentCheckOk: true,
+        racyCheckOk: true,
+        context: {
+          client: {
+            clientName: 'ANDROID_VR',
+            clientVersion: '1.56.21',
+            androidSdkVersion: 32,
+            hl: 'en',
+            gl: 'US',
+          },
+        },
+      }),
+    });
+    clearTimeout(timeout);
+
+    if (!res.ok) return null;
+    const data = await res.json();
+    const formats = data?.streamingData?.adaptiveFormats || [];
+    const audioFormats = formats.filter(f => f.mimeType?.startsWith('audio/') && f.url);
+    if (!audioFormats.length) return null;
+
+    // Prefer audio/mp4 (itag 140 ~128kbps, or itag 139 ~48kbps) for universal Safari/Chrome <audio> playback
+    const mp4Formats = audioFormats.filter(f => f.mimeType.includes('audio/mp4'));
+    const chosen =
+      mp4Formats.find(f => f.itag === 140) ||
+      mp4Formats[0] ||
+      audioFormats[0];
+
+    const info = {
+      url: chosen.url,
+      mimeType: (chosen.mimeType || 'audio/mp4').split(';')[0].trim(),
+      contentLength: chosen.contentLength ? Number(chosen.contentLength) : null,
+      bitrate: chosen.bitrate || null,
+    };
+
+    setCache(cacheKey, info);
+    return info;
+  } catch (err) {
+    clearTimeout(timeout);
+    console.warn('[YTAudio] Stream extraction failed:', err.message);
+    return null;
+  }
+}
+
