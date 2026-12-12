@@ -250,10 +250,14 @@ async function resolveVideoInput({ videoId, youtubeUrl, url, query, title }) {
   if (!resolvedId && (query || rawInput)) {
     const searchQuery = String(query || rawInput).trim();
     if (searchQuery) {
-      const results = await searchYouTube(searchQuery, 1);
-      if (results && results.length > 0) {
-        resolvedId = results[0].videoId;
-        if (!resolvedTitle) resolvedTitle = sanitize(results[0].title, 100);
+      try {
+        const results = await searchYouTube(searchQuery, 1);
+        if (results && results.length > 0) {
+          resolvedId = results[0].id || results[0].videoId;
+          if (!resolvedTitle) resolvedTitle = sanitize(results[0].title, 100);
+        }
+      } catch (err) {
+        console.warn('[API] resolveVideoInput search failed:', err.message);
       }
     }
   }
