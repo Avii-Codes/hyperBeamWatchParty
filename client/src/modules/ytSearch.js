@@ -1,7 +1,7 @@
 // ─── Inline YouTube Search & Discovery Engine (Queue Area) ───────────────────
 // Zero-API-key scraper and public suggestions client embedded directly inside the Queue panel.
 
-import { escHtml, toast, extractPlaylistId } from '../utils.js';
+import { escHtml, toast, extractPlaylistId, isSpotifyLink } from '../utils.js';
 
 let searchInputEl = null;
 let searchBtnEl = null;
@@ -14,6 +14,7 @@ let closeSearchBtnEl = null;
 let currentOnPlay = null;
 let currentOnQueue = null;
 let currentOnPlaylist = null;
+let currentOnSpotify = null;
 let debounceTimer = null;
 let activeSearchQuery = '';
 
@@ -28,6 +29,7 @@ export function initQueueSearch({
   onPlay,
   onQueue,
   onPlaylist,
+  onSpotify,
 }) {
   searchInputEl = searchInput;
   searchBtnEl = searchBtn;
@@ -39,6 +41,7 @@ export function initQueueSearch({
   currentOnPlay = onPlay;
   currentOnQueue = onQueue;
   currentOnPlaylist = onPlaylist;
+  currentOnSpotify = onSpotify;
 
   // Prevent native spellcheck interference
   searchInputEl?.setAttribute('spellcheck', 'false');
@@ -112,6 +115,13 @@ export function closeQueueSearch() {
 function handleSearchSubmit() {
   const val = (searchInputEl?.value || '').trim();
   if (!val) return;
+
+  if (isSpotifyLink(val) && currentOnSpotify) {
+    currentOnSpotify(val);
+    if (searchInputEl) searchInputEl.value = '';
+    closeQueueSearch();
+    return;
+  }
 
   const playlistId = extractPlaylistId(val);
   if (playlistId && currentOnPlaylist) {

@@ -229,9 +229,19 @@ export async function fetchYouTubePlaylist(playlistId, limit = 100) {
 
   const videos = [];
   const seenIds = new Set();
+  let skippedCount = 0;
+
+  function isUnavailableTitle(t) {
+    const lower = (t || '').trim().toLowerCase();
+    return lower === '[deleted video]' || lower === '[private video]' || lower === '[unavailable video]';
+  }
 
   function addVideo(id, title) {
     if (!id || seenIds.has(id) || videos.length >= limit) return;
+    if (isUnavailableTitle(title)) {
+      skippedCount++;
+      return;
+    }
     seenIds.add(id);
     videos.push({
       id,
@@ -252,6 +262,10 @@ export async function fetchYouTubePlaylist(playlistId, limit = 100) {
     if (node.playlistVideoRenderer?.videoId) {
       const v = node.playlistVideoRenderer;
       const t = v.title?.runs?.[0]?.text || v.title?.simpleText;
+      if (v.isPlayable === false) {
+        skippedCount++;
+        return;
+      }
       addVideo(v.videoId, t);
       return;
     }
@@ -272,7 +286,7 @@ export async function fetchYouTubePlaylist(playlistId, limit = 100) {
 
   walk(parsed.contents);
 
-  const result = { playlistId: cleanListId, title: playlistTitle, videos };
+  const result = { playlistId: cleanListId, title: playlistTitle, videos, skippedCount };
   if (videos.length > 0) setCache(cacheKey, result);
   return result;
 }

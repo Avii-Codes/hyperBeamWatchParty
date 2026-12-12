@@ -55,6 +55,14 @@ export function extractPlaylistId(urlOrId) {
   return listId;
 }
 
+// Check if input is a Spotify track, album, or playlist link/URI
+export function isSpotifyLink(urlOrId) {
+  if (!urlOrId) return false;
+  const str = urlOrId.trim();
+  return /open\.spotify\.com\/(?:intl-[a-z-]+\/)?(track|playlist|album)\/[a-zA-Z0-9]+/i.test(str) ||
+    /^spotify:(track|playlist|album):[a-zA-Z0-9]+$/i.test(str);
+}
+
 // Copy text to clipboard
 export async function copyToClipboard(text) {
   try {

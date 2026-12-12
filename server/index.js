@@ -8,6 +8,7 @@ import { existsSync } from 'fs';
 import { createHash, randomBytes } from 'crypto';
 import 'dotenv/config';
 import { searchYouTube, getSuggestions, fetchVideoTitle, extractPlaylistId, fetchYouTubePlaylist } from './ytSearch.js';
+import { extractSpotifyInfo, resolveSpotifyToYouTube } from './spotify.js';
 import { isCommandOrAiTrigger, handleAiCommand } from './aiAgent.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -205,10 +206,13 @@ function buildNowPlaying(room) {
   const videoId = yt.videoId || null;
   return {
     source: room.source,
+    playbackMode: room.playbackMode || 'video',
+    sourceType: room.ytState.sourceType || 'youtube',
+    audioUrl: room.ytState.audioUrl || null,
     videoId,
     title: yt.title || (videoId ? `YouTube (${videoId})` : null),
     url: videoId ? `https://www.youtube.com/watch?v=${videoId}` : null,
-    thumbnail: videoId ? `https://img.youtube.com/vi/${videoId}/mqdefault.jpg` : null,
+    thumbnail: room.ytState.coverUrl || (videoId ? `https://img.youtube.com/vi/${videoId}/mqdefault.jpg` : null),
     isPlaying: yt.isPlaying,
     time: Number(yt.time.toFixed(2)),
     formattedTime: formatDurationSec(yt.time),
@@ -273,19 +277,59 @@ async function resolveVideoInput({ videoId, youtubeUrl, url, query, title }) {
   };
 }
 
-async function resolveMediaInput({ playlistId, playlistUrl, videoId, youtubeUrl, url, query, title }) {
-  const plId = extractPlaylistId(playlistId || playlistUrl || youtubeUrl || url || query || videoId || '');
+async function resolveMediaInput({ playlistId, playlistUrl, spotifyUrl, videoId, youtubeUrl, url, query, title }) {
+  const rawCandidate = spotifyUrl || playlistUrl || youtubeUrl || url || query || videoId || '';
+
+  // 1. Check Spotify link/URI (track, album, or playlist) -> resolve to YouTube audio
+  const spInfo = extractSpotifyInfo(rawCandidate);
+  if (spInfo) {
+    try {
+      const sp = await resolveSpotifyToYouTube(spInfo, { maxTracks: 50 });
+      if (sp && sp.videos.length > 0) {
+        return {
+          isSpotify: true,
+          isPlaylist: sp.isPlaylist,
+          playlistId: spInfo.id,
+          playlistTitle: sp.playlistTitle,
+          coverUrl: sp.coverUrl,
+          skippedCount: sp.skippedCount || 0,
+          videos: sp.videos.map(v => ({
+            videoId: v.videoId,
+            title: sanitize(v.title, 100) || `YouTube (${v.videoId})`,
+            sourceType: 'spotify',
+            coverUrl: v.coverUrl || sp.coverUrl || null,
+          })),
+        };
+      }
+      return {
+        isSpotify: true,
+        isPlaylist: spInfo.type !== 'track',
+        playlistTitle: sp?.playlistTitle || 'Spotify',
+        skippedCount: sp?.skippedCount || 0,
+        videos: [],
+      };
+    } catch (err) {
+      console.warn('[API] resolveMediaInput Spotify fetch failed:', err.message);
+      return { isSpotify: true, isPlaylist: spInfo.type !== 'track', videos: [], error: err.message };
+    }
+  }
+
+  // 2. Check YouTube playlist link
+  const plId = extractPlaylistId(playlistId || rawCandidate);
   if (plId) {
     try {
       const pl = await fetchYouTubePlaylist(plId, 100);
       if (pl.videos && pl.videos.length > 0) {
         return {
+          isSpotify: false,
           isPlaylist: true,
           playlistId: pl.playlistId,
           playlistTitle: pl.title,
+          skippedCount: pl.skippedCount || 0,
           videos: pl.videos.map(v => ({
             videoId: v.id,
             title: sanitize(v.title, 100) || `YouTube (${v.id})`,
+            sourceType: 'youtube',
           })),
         };
       }
@@ -294,11 +338,27 @@ async function resolveMediaInput({ playlistId, playlistUrl, videoId, youtubeUrl,
     }
   }
 
+  // 3. Direct audio URL (.mp3, .ogg, .wav, .m4a, .aac, .flac)
+  if (typeof rawCandidate === 'string' && /^https?:\/\/.+\.(mp3|ogg|wav|m4a|aac|flac)(\?.*)?$/i.test(rawCandidate.trim())) {
+    return {
+      isSpotify: false,
+      isPlaylist: false,
+      videos: [{
+        videoId: null,
+        audioUrl: rawCandidate.trim(),
+        title: title ? sanitize(title, 100) : 'Audio Stream',
+        sourceType: 'audio_url',
+      }],
+    };
+  }
+
+  // 4. Single YouTube video or search query
   const single = await resolveVideoInput({ videoId, youtubeUrl, url, query, title });
-  if (!single.videoId) return { isPlaylist: false, videos: [] };
+  if (!single.videoId) return { isSpotify: false, isPlaylist: false, videos: [] };
   return {
+    isSpotify: false,
     isPlaylist: false,
-    videos: [single],
+    videos: [{ ...single, sourceType: 'youtube' }],
   };
 }
 
@@ -308,6 +368,9 @@ function enqueuePlaylistVideos(room, videos, addedBy) {
     id: generateId(),
     videoId: v.videoId,
     title: v.title || `YouTube (${v.videoId})`,
+    sourceType: v.sourceType || 'youtube',
+    coverUrl: v.coverUrl || null,
+    audioUrl: v.audioUrl || null,
     addedBy,
   }));
   room.queue.push(...addedItems);
@@ -382,6 +445,7 @@ app.post('/api/rooms', async (req, res) => {
   const resolvedMedia = await resolveMediaInput({
     playlistId: body.playlistId,
     playlistUrl: body.playlistUrl,
+    spotifyUrl: body.spotifyUrl,
     videoId: body.videoId,
     youtubeUrl: body.youtubeUrl,
     url: body.url,
@@ -390,10 +454,14 @@ app.post('/api/rooms', async (req, res) => {
   });
 
   const firstVideo = resolvedMedia.videos[0] || null;
-  const hasInitialVideo = Boolean(firstVideo?.videoId);
+  const hasInitialVideo = Boolean(firstVideo?.videoId || firstVideo?.audioUrl);
   const source = ['drawer', 'youtube', 'hyperbeam'].includes(body.source)
     ? body.source
     : (hasInitialVideo ? 'youtube' : 'drawer');
+
+  const playbackMode = (body.playbackMode === 'audio' || body.audioOnly === true)
+    ? 'audio'
+    : (body.playbackMode === 'video' ? 'video' : (resolvedMedia.isSpotify ? 'audio' : 'video'));
 
   // Specific rooms (youtube / hyperbeam) lock out the App Drawer by default unless lockSource: false
   const lockSource = typeof body.lockSource === 'boolean'
@@ -434,6 +502,9 @@ app.post('/api/rooms', async (req, res) => {
       id: generateId(),
       videoId: v.videoId,
       title: v.title,
+      sourceType: v.sourceType || 'youtube',
+      coverUrl: v.coverUrl || null,
+      audioUrl: v.audioUrl || null,
       addedBy: creator || 'API',
     }))
     : [];
@@ -446,6 +517,7 @@ app.post('/api/rooms', async (req, res) => {
     passwordHash,
     inviteToken,
     source,
+    playbackMode,
     lockSource,
     embedUrl,
     sessionId,
@@ -453,6 +525,9 @@ app.post('/api/rooms', async (req, res) => {
     ytState: {
       videoId: initialVideoId,
       title: initialTitle,
+      sourceType: firstVideo?.sourceType || 'youtube',
+      coverUrl: firstVideo?.coverUrl || null,
+      audioUrl: firstVideo?.audioUrl || null,
       isPlaying: hasInitialVideo,
       time: 0,
       lastUpdate: Date.now(),
@@ -484,6 +559,7 @@ app.post('/api/rooms', async (req, res) => {
     isPrivate,
     hasPassword: Boolean(passwordHash),
     source: room.source,
+    playbackMode: room.playbackMode,
     lockSource: room.lockSource,
     url: link,
     link,
@@ -536,6 +612,7 @@ app.get('/api/rooms/:id', (req, res) => {
     isPrivate: room.visibility === 'private',
     hasPassword: Boolean(room.passwordHash),
     source: room.source,
+    playbackMode: room.playbackMode || 'video',
     lockSource: Boolean(room.lockSource),
     url: link,
     link,
@@ -616,6 +693,7 @@ app.post('/api/rooms/:id/queue', async (req, res) => {
   const resolved = await resolveMediaInput({
     playlistId: body.playlistId,
     playlistUrl: body.playlistUrl,
+    spotifyUrl: body.spotifyUrl,
     videoId: body.videoId,
     youtubeUrl: body.youtubeUrl,
     url: body.url,
@@ -625,7 +703,8 @@ app.post('/api/rooms/:id/queue', async (req, res) => {
 
   if (!resolved.videos.length) {
     return res.status(400).json({
-      error: 'Provide a valid youtubeUrl, playlistUrl, videoId, or search query.',
+      error: resolved.error || 'Provide a valid youtubeUrl, playlistUrl, spotifyUrl, videoId, or search query.',
+      skippedCount: resolved.skippedCount || 0,
     });
   }
 
@@ -639,8 +718,9 @@ app.post('/api/rooms/:id/queue', async (req, res) => {
     username: addedBy,
   });
 
+  const skipNote = resolved.skippedCount ? ` (${resolved.skippedCount} unavailable skipped)` : '';
   if (resolved.isPlaylist) {
-    addSystemMessage(room, `${addedBy} added playlist "${resolved.playlistTitle}" (${addedItems.length} videos) to queue 📋`);
+    addSystemMessage(room, `${addedBy} added ${resolved.isSpotify ? 'Spotify ' : ''}playlist "${resolved.playlistTitle}" (${addedItems.length} tracks${skipNote}) to queue 📋`);
   } else {
     addSystemMessage(room, `${addedBy} added "${addedItems[0].title}" to queue 📋`);
   }
@@ -648,8 +728,10 @@ app.post('/api/rooms/:id/queue', async (req, res) => {
   res.status(201).json({
     success: true,
     isPlaylist: resolved.isPlaylist,
+    isSpotify: Boolean(resolved.isSpotify),
     playlistTitle: resolved.playlistTitle || null,
     addedCount: addedItems.length,
+    skippedCount: resolved.skippedCount || 0,
     addedItem: formatQueueItem(addedItems[0]),
     addedItems: addedItems.map(formatQueueItem),
     count: room.queue.length,
@@ -777,6 +859,9 @@ app.post('/api/rooms/:id/playback', async (req, res) => {
     const nextItem = room.queue.shift();
     room.ytState.videoId = nextItem.videoId;
     room.ytState.title = nextItem.title;
+    room.ytState.sourceType = nextItem.sourceType || 'youtube';
+    room.ytState.coverUrl = nextItem.coverUrl || null;
+    room.ytState.audioUrl = nextItem.audioUrl || null;
     room.ytState.time = 0;
     room.ytState.isPlaying = true;
     room.ytState.lastUpdate = Date.now();
@@ -785,6 +870,10 @@ app.post('/api/rooms/:id/playback', async (req, res) => {
       type: 'yt_sync',
       action: 'change_video',
       videoId: nextItem.videoId,
+      audioUrl: room.ytState.audioUrl,
+      title: room.ytState.title,
+      sourceType: room.ytState.sourceType,
+      coverUrl: room.ytState.coverUrl,
       username: actor,
     });
     broadcastToRoom(room.id, {
@@ -793,10 +882,24 @@ app.post('/api/rooms/:id/playback', async (req, res) => {
       username: actor,
     });
     addSystemMessage(room, `${actor} skipped to "${nextItem.title}" ⏭️`);
+  } else if (action === 'set_playback_mode' || action === 'audio' || action === 'video' || action === 'toggle_audio') {
+    const requestedMode = (action === 'audio' || action === 'video')
+      ? action
+      : (action === 'toggle_audio'
+        ? (room.playbackMode === 'audio' ? 'video' : 'audio')
+        : (body.playbackMode === 'audio' ? 'audio' : 'video'));
+    room.playbackMode = requestedMode;
+    broadcastToRoom(room.id, {
+      type: 'playback_mode_changed',
+      playbackMode: room.playbackMode,
+      username: actor,
+    });
+    addSystemMessage(room, `${actor} switched to ${room.playbackMode === 'audio' ? '🎵 Audio-Only' : '🎬 Video'} mode`);
   } else if (action === 'change_video' || action === 'load') {
     const resolved = await resolveMediaInput({
       playlistId: body.playlistId,
       playlistUrl: body.playlistUrl,
+      spotifyUrl: body.spotifyUrl,
       videoId: body.videoId,
       youtubeUrl: body.youtubeUrl,
       url: body.url,
@@ -804,22 +907,39 @@ app.post('/api/rooms/:id/playback', async (req, res) => {
       title: body.title,
     });
     if (!resolved.videos.length) {
-      return res.status(400).json({ error: 'Provide a valid youtubeUrl, playlistUrl, videoId, or query.' });
+      return res.status(400).json({ error: resolved.error || 'Provide a valid youtubeUrl, playlistUrl, spotifyUrl, videoId, or query.' });
     }
     const first = resolved.videos[0];
     room.ytState.videoId = first.videoId;
     room.ytState.title = first.title;
+    room.ytState.sourceType = first.sourceType || 'youtube';
+    room.ytState.coverUrl = first.coverUrl || null;
+    room.ytState.audioUrl = first.audioUrl || null;
     room.ytState.time = 0;
     room.ytState.isPlaying = true;
     room.ytState.lastUpdate = Date.now();
+
+    if (body.playbackMode === 'audio' || body.playbackMode === 'video') {
+      room.playbackMode = body.playbackMode;
+      broadcastToRoom(room.id, {
+        type: 'playback_mode_changed',
+        playbackMode: room.playbackMode,
+        username: actor,
+      });
+    }
 
     broadcastToRoom(room.id, {
       type: 'yt_sync',
       action: 'change_video',
       videoId: first.videoId,
+      audioUrl: room.ytState.audioUrl,
+      title: room.ytState.title,
+      sourceType: room.ytState.sourceType,
+      coverUrl: room.ytState.coverUrl,
       username: actor,
     });
 
+    const skipNote = resolved.skippedCount ? ` (${resolved.skippedCount} unavailable skipped)` : '';
     if (resolved.isPlaylist && resolved.videos.length > 1) {
       enqueuePlaylistVideos(room, resolved.videos.slice(1), actor);
       broadcastToRoom(room.id, {
@@ -827,22 +947,52 @@ app.post('/api/rooms/:id/playback', async (req, res) => {
         queue: room.queue,
         username: actor,
       });
-      addSystemMessage(room, `${actor} loaded playlist "${resolved.playlistTitle}" (${resolved.videos.length} videos) 🎬`);
+      addSystemMessage(room, `${actor} loaded ${resolved.isSpotify ? 'Spotify ' : ''}playlist "${resolved.playlistTitle}" (${resolved.videos.length} tracks${skipNote}) 🎬`);
     } else {
       addSystemMessage(room, `${actor} loaded "${first.title}" 🎬`);
     }
   } else {
     return res.status(400).json({
-      error: 'Invalid action. Supported actions: play, pause, resume, toggle, seek, skip, next, change_video, load.',
+      error: 'Invalid action. Supported actions: play, pause, resume, toggle, seek, skip, next, change_video, load, set_playback_mode, audio, video, toggle_audio.',
     });
   }
 
   res.json({
     success: true,
     action,
+    playbackMode: room.playbackMode || 'video',
     nowPlaying: buildNowPlaying(room),
     ytState: getCalculatedYtState(room),
     queue: (room.queue || []).map(formatQueueItem),
+  });
+});
+
+// POST /api/rooms/:id/playback-mode — switch between 'audio' and 'video' playback
+app.post('/api/rooms/:id/playback-mode', (req, res) => {
+  const room = requireRoomAccess(req, res);
+  if (!room) return;
+
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const mode = body.playbackMode === 'audio' || body.audioOnly === true
+    ? 'audio'
+    : (body.playbackMode === 'video' || body.audioOnly === false
+      ? 'video'
+      : (room.playbackMode === 'audio' ? 'video' : 'audio'));
+
+  const actor = sanitize(body.username || 'API', 30) || 'API';
+  room.playbackMode = mode;
+
+  broadcastToRoom(room.id, {
+    type: 'playback_mode_changed',
+    playbackMode: room.playbackMode,
+    username: actor,
+  });
+  addSystemMessage(room, `${actor} switched to ${room.playbackMode === 'audio' ? '🎵 Audio-Only' : '🎬 Video'} mode`);
+
+  res.json({
+    success: true,
+    playbackMode: room.playbackMode,
+    nowPlaying: buildNowPlaying(room),
   });
 });
 
@@ -1034,9 +1184,11 @@ wss.on('connection', (ws, req) => {
           type: 'history',
           messages: room.messages.slice(-50),
           source: room.source,
+          playbackMode: room.playbackMode || 'video',
           lockSource: Boolean(room.lockSource),
           visibility: room.visibility,
           embedUrl: room.embedUrl,
+          nowPlaying: buildNowPlaying(room),
           ytState: getCalculatedYtState(room),
           queue: room.queue || [],
           users: [...room.users],
@@ -1121,41 +1273,61 @@ wss.on('connection', (ws, req) => {
 
         const { action, time, videoId, wasPlaying } = msg;
 
-        if (action === 'change_video') {
-          const plId = msg.playlistId ? sanitize(msg.playlistId, 128) : extractPlaylistId(msg.url || videoId || '');
-          if (plId) {
-            try {
-              const pl = await fetchYouTubePlaylist(plId, 100);
-              if (pl.videos.length > 0) {
-                const first = pl.videos[0];
-                room.ytState.videoId = first.id;
-                room.ytState.title = sanitize(first.title, 100) || `YouTube (${first.id})`;
-                room.ytState.time = 0;
-                room.ytState.isPlaying = true;
-                room.ytState.lastUpdate = Date.now();
+        if (action === 'set_playback_mode') {
+          const mode = msg.playbackMode === 'audio' ? 'audio' : 'video';
+          room.playbackMode = mode;
+          broadcastToRoom(room.id, {
+            type: 'playback_mode_changed',
+            playbackMode: room.playbackMode,
+            username: client.username,
+          });
+          addSystemMessage(room, `${client.username} switched to ${room.playbackMode === 'audio' ? '🎵 Audio-Only' : '🎬 Video'} mode`);
+          return;
+        }
 
+        if (action === 'change_video') {
+          if (msg.spotifyUrl || msg.playlistId || msg.url) {
+            const resolved = await resolveMediaInput({
+              playlistId: msg.playlistId,
+              spotifyUrl: msg.spotifyUrl,
+              url: msg.url,
+            });
+            if (resolved.videos.length > 0) {
+              const first = resolved.videos[0];
+              room.ytState.videoId = first.videoId;
+              room.ytState.title = first.title;
+              room.ytState.sourceType = first.sourceType || 'youtube';
+              room.ytState.coverUrl = first.coverUrl || null;
+              room.ytState.audioUrl = first.audioUrl || null;
+              room.ytState.time = 0;
+              room.ytState.isPlaying = true;
+              room.ytState.lastUpdate = Date.now();
+
+              broadcastToRoom(room.id, {
+                type: 'yt_sync',
+                action: 'change_video',
+                videoId: first.videoId,
+                audioUrl: room.ytState.audioUrl,
+                title: room.ytState.title,
+                sourceType: room.ytState.sourceType,
+                coverUrl: room.ytState.coverUrl,
+                username: client.username,
+              });
+
+              if (resolved.isPlaylist && resolved.videos.length > 1) {
+                enqueuePlaylistVideos(room, resolved.videos.slice(1), client.username);
                 broadcastToRoom(room.id, {
-                  type: 'yt_sync',
-                  action: 'change_video',
-                  videoId: first.id,
+                  type: 'yt_queue_update',
+                  queue: room.queue,
                   username: client.username,
                 });
-
-                if (pl.videos.length > 1) {
-                  enqueuePlaylistVideos(room, pl.videos.slice(1).map(v => ({
-                    videoId: v.id,
-                    title: sanitize(v.title, 100) || `YouTube (${v.id})`,
-                  })), client.username);
-                  broadcastToRoom(room.id, {
-                    type: 'yt_queue_update',
-                    queue: room.queue,
-                    username: client.username,
-                  });
-                }
-                addSystemMessage(room, `${client.username} loaded playlist "${pl.title}" (${pl.videos.length} videos) 🎬`);
               }
-            } catch (err) {
-              console.warn('[WS] Playlist change_video failed:', err.message);
+              const skipNote = resolved.skippedCount ? ` (${resolved.skippedCount} unavailable skipped)` : '';
+              if (resolved.isPlaylist) {
+                addSystemMessage(room, `${client.username} loaded ${resolved.isSpotify ? 'Spotify ' : ''}playlist "${resolved.playlistTitle}" (${resolved.videos.length} tracks${skipNote}) 🎬`);
+              } else {
+                addSystemMessage(room, `${client.username} loaded "${first.title}" 🎬`);
+              }
             }
             return;
           }
@@ -1216,25 +1388,26 @@ wss.on('connection', (ws, req) => {
             username: client.username,
           }, ws);
         } else if (action === 'queue_add') {
-          const plId = msg.playlistId ? sanitize(msg.playlistId, 128) : extractPlaylistId(msg.url || videoId || '');
-          if (plId) {
-            try {
-              const pl = await fetchYouTubePlaylist(plId, 100);
-              if (pl.videos.length > 0) {
-                const addedItems = enqueuePlaylistVideos(room, pl.videos.map(v => ({
-                  videoId: v.id,
-                  title: sanitize(v.title, 100) || `YouTube (${v.id})`,
-                })), client.username);
-                broadcastToRoom(room.id, {
-                  type: 'yt_queue_update',
-                  queue: room.queue,
-                  addedItem: addedItems[0],
-                  username: client.username,
-                });
-                addSystemMessage(room, `${client.username} added playlist "${pl.title}" (${addedItems.length} videos) to queue 📋`);
+          if (msg.spotifyUrl || msg.playlistId || msg.url) {
+            const resolved = await resolveMediaInput({
+              playlistId: msg.playlistId,
+              spotifyUrl: msg.spotifyUrl,
+              url: msg.url,
+            });
+            if (resolved.videos.length > 0) {
+              const addedItems = enqueuePlaylistVideos(room, resolved.videos, client.username);
+              broadcastToRoom(room.id, {
+                type: 'yt_queue_update',
+                queue: room.queue,
+                addedItem: addedItems[0],
+                username: client.username,
+              });
+              const skipNote = resolved.skippedCount ? ` (${resolved.skippedCount} unavailable skipped)` : '';
+              if (resolved.isPlaylist) {
+                addSystemMessage(room, `${client.username} added ${resolved.isSpotify ? 'Spotify ' : ''}playlist "${resolved.playlistTitle}" (${addedItems.length} tracks${skipNote}) to queue 📋`);
+              } else {
+                addSystemMessage(room, `${client.username} added "${addedItems[0].title}" to queue 📋`);
               }
-            } catch (err) {
-              console.warn('[WS] Playlist queue_add failed:', err.message);
             }
             return;
           }

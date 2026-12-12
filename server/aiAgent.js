@@ -2,6 +2,7 @@
 // Zero-cost, runs on Node server with YouTube search, playback controls & conversational AI.
 
 import { searchYouTube, fetchVideoTitle, extractPlaylistId, fetchYouTubePlaylist } from './ytSearch.js';
+import { extractSpotifyInfo, resolveSpotifyToYouTube } from './spotify.js';
 
 export function extractYouTubeId(urlOrId = '') {
   if (!urlOrId) return null;
@@ -83,6 +84,64 @@ export async function handleAiCommand({ room, client, rawText, userMsgId, broadc
           return;
         } else {
           sendBotReply('What should I play? Try `/play <song or link>` (e.g. `/play lofi girl` or `/play sunflower`) 🎶');
+          return;
+        }
+      }
+
+      // Check if Spotify link (track, album, or playlist -> YouTube audio)
+      const spInfo = extractSpotifyInfo(args);
+      if (spInfo) {
+        try {
+          const sp = await resolveSpotifyToYouTube(spInfo, { maxTracks: 50 });
+          if (sp && sp.videos.length > 0) {
+            const first = sp.videos[0];
+            const stageChanged = room.source !== 'youtube';
+            room.source = 'youtube';
+            room.playbackMode = 'audio';
+            if (!room.ytState) {
+              room.ytState = { videoId: first.videoId, title: first.title, sourceType: 'spotify', coverUrl: first.coverUrl, time: 0, isPlaying: true, lastUpdate: Date.now() };
+            } else {
+              room.ytState.videoId = first.videoId;
+              room.ytState.title = first.title;
+              room.ytState.sourceType = 'spotify';
+              room.ytState.coverUrl = first.coverUrl;
+              room.ytState.time = 0;
+              room.ytState.isPlaying = true;
+              room.ytState.lastUpdate = Date.now();
+            }
+
+            if (!room.queue) room.queue = [];
+            const queuedRest = sp.videos.slice(1).map(v => ({
+              id: Math.random().toString(36).slice(2, 10),
+              videoId: v.videoId,
+              title: v.title,
+              sourceType: 'spotify',
+              coverUrl: v.coverUrl,
+              addedBy: client.username,
+              addedAt: Date.now(),
+            }));
+            room.queue.push(...queuedRest);
+
+            if (stageChanged) {
+              broadcastToRoom(room.id, { type: 'mode_changed', source: 'youtube', username: 'WatchBot' });
+            }
+            broadcastToRoom(room.id, { type: 'playback_mode_changed', playbackMode: 'audio', username: 'WatchBot' });
+            broadcastToRoom(room.id, { type: 'yt_sync', action: 'change_video', videoId: first.videoId, title: first.title, sourceType: 'spotify', coverUrl: first.coverUrl, username: 'WatchBot' });
+            broadcastToRoom(room.id, { type: 'yt_queue_update', queue: room.queue, username: 'WatchBot' });
+
+            const skipNote = sp.skippedCount ? ` (${sp.skippedCount} unavailable skipped)` : '';
+            if (sp.isPlaylist) {
+              sendBotReply(`Now playing Spotify playlist **${sp.playlistTitle}** (${sp.videos.length} tracks${skipNote}) in Audio Mode for @${client.username}! Starting with **${first.title}** 🎵`);
+            } else {
+              sendBotReply(`Now playing Spotify track **${first.title}** in Audio Mode for @${client.username}! 🎵`);
+            }
+            return;
+          }
+          sendBotReply(`Couldn't find playable audio for that Spotify link.`);
+          return;
+        } catch (err) {
+          console.error('[AI] Spotify /play failed:', err.message);
+          sendBotReply('Had trouble loading that Spotify link. Try another link or search by song name!');
           return;
         }
       }
@@ -265,6 +324,46 @@ export async function handleAiCommand({ room, client, rawText, userMsgId, broadc
         return;
       }
 
+      const spInfo = extractSpotifyInfo(args);
+      if (spInfo) {
+        try {
+          const sp = await resolveSpotifyToYouTube(spInfo, { maxTracks: 50 });
+          if (sp && sp.videos.length > 0) {
+            if (!room.queue) room.queue = [];
+            const added = sp.videos.map(v => ({
+              id: Math.random().toString(36).slice(2, 10),
+              videoId: v.videoId,
+              title: v.title,
+              sourceType: 'spotify',
+              coverUrl: v.coverUrl,
+              addedBy: client.username,
+              addedAt: Date.now(),
+            }));
+            room.queue.push(...added);
+
+            broadcastToRoom(room.id, {
+              type: 'yt_queue_update',
+              queue: room.queue,
+              username: 'WatchBot',
+            });
+
+            const skipNote = sp.skippedCount ? ` (${sp.skippedCount} unavailable skipped)` : '';
+            if (sp.isPlaylist) {
+              sendBotReply(`Added Spotify playlist **${sp.playlistTitle}** (${added.length} tracks${skipNote}) to the queue! 🎵`);
+            } else {
+              sendBotReply(`Added Spotify track **${added[0].title}** to the queue! 🎵`);
+            }
+            return;
+          }
+          sendBotReply(`Couldn't find playable audio for that Spotify link.`);
+          return;
+        } catch (err) {
+          console.error('[AI] Spotify /queue failed:', err.message);
+          sendBotReply('Failed to load that Spotify link.');
+          return;
+        }
+      }
+
       const playlistId = extractPlaylistId(args);
       if (playlistId) {
         try {
@@ -337,7 +436,19 @@ export async function handleAiCommand({ room, client, rawText, userMsgId, broadc
       return;
     }
 
-    // 6. /clear
+    // 6. /audio or /video mode switch
+    if (command === 'audio' || command === 'video') {
+      room.playbackMode = command;
+      broadcastToRoom(room.id, {
+        type: 'playback_mode_changed',
+        playbackMode: command,
+        username: 'WatchBot',
+      });
+      sendBotReply(`Switched room to **${command === 'audio' ? '🎵 Audio-Only' : '🎬 Video'}** mode!`);
+      return;
+    }
+
+    // 7. /clear
     if (command === 'clear') {
       const hadItems = room.queue && room.queue.length > 0;
       room.queue = [];

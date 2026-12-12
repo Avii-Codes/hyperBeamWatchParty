@@ -1,5 +1,5 @@
 import './style.css';
-import { getUsername, setUsername, formatTime, getRoomUrl, escHtml, copyToClipboard, toast, extractYouTubeId, extractPlaylistId } from './utils.js';
+import { getUsername, setUsername, formatTime, getRoomUrl, escHtml, copyToClipboard, toast, extractYouTubeId, extractPlaylistId, isSpotifyLink } from './utils.js';
 import { RoomSocket } from './socket.js';
 import { initQueueSearch, openQueueSearch, closeQueueSearch, isQueueSearchActive } from './modules/ytSearch.js';
 import { initChatReplies, getReplyTarget, setReplyTarget, clearReplyTarget, renderQuoteHtml, wireQuoteClicks, attachMessageInteractions, initChatAutocomplete, isAutocompleteOpen } from './modules/chat.js';
@@ -659,6 +659,10 @@ function renderRoom() {
                 <button class="btn-icon btn-sm bar-ctrl-btn" id="btn-bar-next" title="Next in Queue" aria-label="Play next in queue">
                   <svg width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><path d="M5 4l10 8-10 8V4z"/><line x1="19" y1="5" x2="19" y2="19"/></svg>
                 </button>
+
+                <button class="btn-icon btn-sm bar-ctrl-btn bar-mode-toggle-btn" id="btn-playback-mode" title="Switch Audio / Video Mode" aria-label="Switch Audio or Video Mode">
+                  <span id="playback-mode-icon">🎬</span>
+                </button>
               </div>
             </div>
 
@@ -710,6 +714,36 @@ function renderRoom() {
           <!-- YouTube Player View -->
           <div class="yt-player-container hidden" id="yt-player-container">
             <div id="yt-player-target"></div>
+          </div>
+
+          <!-- Audio-Only Stage View -->
+          <div class="audio-player-stage hidden" id="audio-player-stage">
+            <div class="audio-stage-bg" id="audio-stage-bg"></div>
+            <div class="audio-stage-card">
+              <div class="audio-stage-art-wrap">
+                <img class="audio-stage-art" id="audio-stage-art" src="" alt="Cover Art" />
+                <div class="audio-eq-bars" id="audio-eq-bars">
+                  <span></span><span></span><span></span><span></span>
+                </div>
+              </div>
+              <div class="audio-stage-details">
+                <div class="audio-stage-top-row">
+                  <span class="audio-stage-badge" id="audio-stage-badge">🎵 Audio-Only Mode</span>
+                  <button class="btn btn-ghost btn-sm audio-switch-video-btn" id="btn-audio-to-video" title="Switch to Video Mode">🎬 Video</button>
+                </div>
+                <div class="audio-stage-title" id="audio-stage-title">Ready to play</div>
+                <div class="audio-progress-wrap">
+                  <span class="audio-time-label" id="audio-time-cur">0:00</span>
+                  <input type="range" class="audio-seek-bar" id="audio-seek-bar" min="0" max="100" value="0" aria-label="Seek audio" />
+                  <span class="audio-time-label" id="audio-time-dur">0:00</span>
+                </div>
+                <div class="audio-volume-row">
+                  <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>
+                  <input type="range" class="audio-volume-slider" id="audio-volume-slider" min="0" max="100" value="100" aria-label="Volume" />
+                </div>
+              </div>
+            </div>
+            <audio id="wb-audio-player" preload="auto" style="display:none"></audio>
           </div>
 
           <!-- Floating Chat Toggle Button (Fixed / Draggable in Fullscreen) -->
@@ -1773,6 +1807,7 @@ async function initRoom(roomId) {
       hbIframe?.classList.add('hidden');
       hbLoading?.classList.add('hidden');
       ytPlayerContainer?.classList.add('hidden');
+      document.getElementById('audio-player-stage')?.classList.add('hidden');
 
       ytModeControls?.classList.add('hidden');
       ytPlaybackControls?.classList.add('hidden');
@@ -1791,6 +1826,8 @@ async function initRoom(roomId) {
       ytPlaybackControls?.classList.remove('hidden');
       barModeInfo?.classList.add('hidden');
 
+      applyPlaybackMode(currentRoom?.playbackMode || 'video');
+
       const targetYt = currentRoom?.ytState || { videoId: '4xDzrJKXOOY', time: 0, isPlaying: false };
       updatePlayPauseIcon(targetYt.isPlaying);
       if (!ytPlayer) {
@@ -1801,6 +1838,7 @@ async function initRoom(roomId) {
     } else if (source === 'hyperbeam') {
       drawer?.classList.add('hidden');
       ytPlayerContainer?.classList.add('hidden');
+      document.getElementById('audio-player-stage')?.classList.add('hidden');
 
       ytModeControls?.classList.add('hidden');
       ytPlaybackControls?.classList.add('hidden');
@@ -1981,6 +2019,103 @@ async function initRoom(roomId) {
         toast('Adding playlist to queue… 📋', 'success');
       }
     },
+    onSpotify: (spotifyUrl) => {
+      const isPlaying = Boolean((ytPlayer?.getPlayerState && ytPlayer.getPlayerState() === 1) || currentRoom?.ytState?.isPlaying);
+      const hasQueue = (currentRoom?.queue?.length || 0) > 0;
+      if (!isPlaying && !hasQueue) {
+        if (currentRoom && currentRoom.playbackMode !== 'audio') {
+          currentRoom.playbackMode = 'audio';
+          applyPlaybackMode('audio');
+          roomSocket?.ytAction('set_playback_mode', { playbackMode: 'audio' });
+        }
+        roomSocket?.ytAction('change_video', { spotifyUrl });
+        toast('Loading Spotify audio… 🎵', 'success');
+      } else {
+        roomSocket?.ytAction('queue_add', { spotifyUrl });
+        toast('Adding Spotify track/playlist to queue… 🎵', 'success');
+      }
+    },
+  });
+
+  function updateAudioStageUi() {
+    const titleEl = document.getElementById('audio-stage-title');
+    const badgeEl = document.getElementById('audio-stage-badge');
+    const artEl = document.getElementById('audio-stage-art');
+    const bgEl = document.getElementById('audio-stage-bg');
+    const eqEl = document.getElementById('audio-eq-bars');
+
+    const yt = currentRoom?.ytState || {};
+    const videoData = ytPlayer?.getVideoData ? ytPlayer.getVideoData() : null;
+    const displayTitle = yt.title || (videoData?.title?.trim()) || (yt.videoId ? `YouTube (${yt.videoId})` : 'Ready to play');
+    const artUrl = yt.coverUrl || (yt.videoId ? `https://img.youtube.com/vi/${yt.videoId}/hqdefault.jpg` : '');
+    const isPlaying = Boolean((ytPlayer?.getPlayerState && ytPlayer.getPlayerState() === 1) || yt.isPlaying);
+
+    if (titleEl) titleEl.textContent = displayTitle;
+    if (badgeEl) {
+      badgeEl.textContent = yt.sourceType === 'spotify' ? '🟢 Spotify → YT Audio' : '🎵 Audio-Only Mode';
+    }
+    if (artEl && artUrl) artEl.src = artUrl;
+    if (bgEl && artUrl) bgEl.style.backgroundImage = `url("${artUrl}")`;
+    if (eqEl) eqEl.classList.toggle('playing', isPlaying);
+  }
+
+  function applyPlaybackMode(mode) {
+    const cleanMode = mode === 'audio' ? 'audio' : 'video';
+    if (currentRoom) currentRoom.playbackMode = cleanMode;
+
+    const ytContainer = document.getElementById('yt-player-container');
+    const audioStage = document.getElementById('audio-player-stage');
+    const toggleBtn = document.getElementById('btn-playback-mode');
+    const toggleIcon = document.getElementById('playback-mode-icon');
+
+    if (currentRoom?.source === 'youtube') {
+      if (cleanMode === 'audio') {
+        ytContainer?.classList.add('yt-audio-hidden');
+        audioStage?.classList.remove('hidden');
+        updateAudioStageUi();
+      } else {
+        ytContainer?.classList.remove('yt-audio-hidden');
+        audioStage?.classList.add('hidden');
+      }
+    } else {
+      ytContainer?.classList.remove('yt-audio-hidden');
+      audioStage?.classList.add('hidden');
+    }
+
+    if (toggleIcon) toggleIcon.textContent = cleanMode === 'audio' ? '🎵' : '🎬';
+    if (toggleBtn) {
+      toggleBtn.classList.toggle('active-audio-mode', cleanMode === 'audio');
+      toggleBtn.title = cleanMode === 'audio' ? 'Audio-Only Mode (click for Video)' : 'Video Mode (click for Audio-Only)';
+    }
+  }
+
+  function toggleAudioVideoMode(forceMode = null) {
+    const current = currentRoom?.playbackMode === 'audio' ? 'audio' : 'video';
+    const next = forceMode || (current === 'audio' ? 'video' : 'audio');
+    applyPlaybackMode(next);
+    roomSocket?.ytAction('set_playback_mode', { playbackMode: next });
+  }
+
+  document.getElementById('btn-playback-mode')?.addEventListener('click', () => toggleAudioVideoMode());
+  document.getElementById('btn-audio-to-video')?.addEventListener('click', () => toggleAudioVideoMode('video'));
+
+  const audioSeekEl = document.getElementById('audio-seek-bar');
+  audioSeekEl?.addEventListener('input', () => {
+    if (!ytPlayer || !ytPlayer.getDuration) return;
+    const dur = ytPlayer.getDuration() || 0;
+    if (dur > 0) {
+      const targetSec = (parseFloat(audioSeekEl.value) / 100) * dur;
+      const isPlaying = ytPlayer.getPlayerState ? ytPlayer.getPlayerState() === 1 : false;
+      roomSocket?.ytAction('seek', { time: targetSec, wasPlaying: isPlaying });
+    }
+  });
+
+  const audioVolEl = document.getElementById('audio-volume-slider');
+  audioVolEl?.addEventListener('input', () => {
+    const vol = parseInt(audioVolEl.value, 10);
+    try { ytPlayer?.setVolume?.(vol); } catch {}
+    const nativeAudio = document.getElementById('wb-audio-player');
+    if (nativeAudio) nativeAudio.volume = Math.max(0, Math.min(1, vol / 100));
   });
 
   // ── Unified Control Bar YouTube Search / URL Input ──
@@ -1992,6 +2127,25 @@ async function initRoom(roomId) {
     if (!rawVal) {
       switchSidebarTab('queue');
       openQueueSearch();
+      return;
+    }
+
+    if (isSpotifyLink(rawVal)) {
+      const isPlaying = Boolean((ytPlayer?.getPlayerState && ytPlayer.getPlayerState() === 1) || currentRoom?.ytState?.isPlaying);
+      const hasQueue = (currentRoom?.queue?.length || 0) > 0;
+      if (isPlaying || hasQueue) {
+        roomSocket?.ytAction('queue_add', { spotifyUrl: rawVal });
+        toast('Adding Spotify track/playlist to queue… 🎵', 'success');
+      } else {
+        if (currentRoom && currentRoom.playbackMode !== 'audio') {
+          currentRoom.playbackMode = 'audio';
+          applyPlaybackMode('audio');
+          roomSocket?.ytAction('set_playback_mode', { playbackMode: 'audio' });
+        }
+        roomSocket?.ytAction('change_video', { spotifyUrl: rawVal });
+        toast('Loading Spotify audio… 🎵', 'success');
+      }
+      if (ytUrlInput) ytUrlInput.value = '';
       return;
     }
 
@@ -2054,6 +2208,7 @@ async function initRoom(roomId) {
       pauseIcon.classList.add('hidden');
       if (btn) btn.title = 'Play';
     }
+    updateAudioStageUi();
   }
 
   function togglePlayPause() {
@@ -2170,6 +2325,17 @@ async function initRoom(roomId) {
           }
           // Do NOT emit on BUFFERING! (Prevents feedback loops)
         },
+        onError: (e) => {
+          console.warn('[YT] Player error code:', e?.data);
+          if (currentRoom?.queue && currentRoom.queue.length > 0) {
+            toast('Track unavailable — skipping to next in queue… ⏭️', 'warning');
+            setTimeout(() => {
+              roomSocket?.ytAction('queue_play_next');
+            }, 900);
+          } else {
+            toast('This video is unavailable or embed-restricted.', 'error');
+          }
+        },
       },
     });
   }
@@ -2199,6 +2365,18 @@ async function initRoom(roomId) {
       const curTime = ytPlayer.getCurrentTime ? ytPlayer.getCurrentTime() : 0;
       const playerState = ytPlayer.getPlayerState ? ytPlayer.getPlayerState() : -1;
       const isPlaying = playerState === 1;
+
+      if (currentRoom?.playbackMode === 'audio') {
+        const dur = ytPlayer.getDuration ? ytPlayer.getDuration() : 0;
+        const seekBar = document.getElementById('audio-seek-bar');
+        const curLbl = document.getElementById('audio-time-cur');
+        const durLbl = document.getElementById('audio-time-dur');
+        if (curLbl) curLbl.textContent = formatDuration(curTime);
+        if (durLbl) durLbl.textContent = dur > 0 ? formatDuration(dur) : 'Live';
+        if (seekBar && dur > 0) {
+          seekBar.value = String(Math.min(100, Math.max(0, (curTime / dur) * 100)));
+        }
+      }
 
       let expectedTime = lastKnownTime;
       if (isPlaying) {
@@ -2252,8 +2430,12 @@ async function initRoom(roomId) {
       updatePlayPauseIcon(true);
       if (currentRoom && currentRoom.ytState) {
         currentRoom.ytState.videoId = videoId;
+        if (msg.title) currentRoom.ytState.title = msg.title;
+        if (msg.sourceType) currentRoom.ytState.sourceType = msg.sourceType;
+        if (msg.coverUrl !== undefined) currentRoom.ytState.coverUrl = msg.coverUrl;
         currentRoom.ytState.isPlaying = true;
       }
+      updateAudioStageUi();
       renderEmbeddedQueue();
       showSyncHud(`<svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2" ry="2"/></svg> <span><strong class="hud-user">${escHtml(username)}</strong> loaded video</span>`, 2500);
     } else if (action === 'seek') {
@@ -2411,6 +2593,7 @@ async function initRoom(roomId) {
       onHistory: (msg) => {
         const sourceChanged = currentRoom.source !== msg.source;
         currentRoom.source = msg.source;
+        if (msg.playbackMode) currentRoom.playbackMode = msg.playbackMode;
         if (typeof msg.lockSource === 'boolean') currentRoom.lockSource = msg.lockSource;
         if (msg.embedUrl) currentRoom.embedUrl = msg.embedUrl;
         if (msg.ytState) currentRoom.ytState = msg.ytState;
@@ -2424,6 +2607,7 @@ async function initRoom(roomId) {
         } else {
           const drawerBtn = document.getElementById('btn-bar-drawer');
           if (drawerBtn) drawerBtn.classList.toggle('hidden', Boolean(currentRoom?.lockSource));
+          applyPlaybackMode(currentRoom.playbackMode || 'video');
           updateDrawerCardLook();
         }
       },
@@ -2433,6 +2617,12 @@ async function initRoom(roomId) {
         if (msg.ytState) currentRoom.ytState = msg.ytState;
         applyViewMode(msg.source);
         toast(`Room switched to ${msg.source === 'youtube' ? 'YouTube' : msg.source === 'hyperbeam' ? 'Browser' : 'App Drawer'}`, 'info');
+      },
+      onPlaybackModeChanged: (msg) => {
+        if (msg.playbackMode) {
+          applyPlaybackMode(msg.playbackMode);
+          toast(`Switched to ${msg.playbackMode === 'audio' ? '🎵 Audio-Only' : '🎬 Video'} mode`, 'info');
+        }
       },
       onYtSync,
       onQueueUpdate: () => {
@@ -2487,6 +2677,9 @@ function connectSocket(roomId, extraHandlers = {}, roomAuth = {}) {
       extraHandlers.onModeChanged?.(msg);
       const stageName = msg.source === 'youtube' ? 'YouTube' : msg.source === 'hyperbeam' ? 'Browser' : 'App Drawer';
       addSystemMessage({ icon: ICON_STAGE, text: `Stage switched to <strong>${stageName}</strong>` });
+    },
+    playback_mode_changed: (msg) => {
+      extraHandlers.onPlaybackModeChanged?.(msg);
     },
     user_joined: (msg) => {
       addSystemMessage({ icon: ICON_JOIN, text: `<strong class="chat-sys-user">${escHtml(msg.username)}</strong> joined the room` }, 'join');
