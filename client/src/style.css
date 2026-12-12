@@ -266,6 +266,39 @@ h1, h2, h3 { font-weight: 700; line-height: 1.2; }
 .modal-title { font-size: 20px; font-weight: 700; margin-bottom: 8px; }
 .modal-desc { font-size: 14px; color: var(--text-muted); margin-bottom: 24px; }
 .modal-actions { display: flex; gap: 10px; justify-content: flex-end; margin-top: 24px; }
+.modal-seg-group {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.modal-seg-btn {
+  flex: 1 1 0;
+  min-width: 96px;
+  padding: 9px 10px;
+  border-radius: var(--radius);
+  background: var(--bg3);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+  font-size: 12.5px;
+  font-weight: 600;
+  text-align: center;
+  transition: var(--transition);
+}
+.modal-seg-btn:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+.modal-seg-btn.active {
+  background: var(--purple-dim);
+  border-color: var(--purple-light);
+  color: var(--text);
+  box-shadow: 0 0 12px rgba(124, 58, 237, 0.25);
+}
+.modal-seg-btn:disabled,
+.modal-seg-btn.disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
 
 /* ─── HOME ─── */
 #view-home {

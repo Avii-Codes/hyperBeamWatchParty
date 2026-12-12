@@ -9,6 +9,7 @@ export class RoomSocket {
     this._connected = false;
     this._roomId = null;
     this._username = null;
+    this._auth = {};
     this._shouldReconnect = false;
     this._reconnectTimer = null;
     this._reconnectAttempts = 0;
@@ -90,7 +91,7 @@ export class RoomSocket {
       this.connect()
         .then(() => {
           if (this._roomId && this._username) {
-            this.join(this._roomId, this._username);
+            this.join(this._roomId, this._username, this._auth);
           }
         })
         .catch(() => {
@@ -105,11 +106,18 @@ export class RoomSocket {
     }
   }
 
-  join(roomId, username) {
+  join(roomId, username, auth = {}) {
     this._roomId = roomId;
     this._username = username;
+    this._auth = auth || {};
     this._shouldReconnect = true;
-    this.send({ type: 'join', roomId, username });
+    this.send({
+      type: 'join',
+      roomId,
+      username,
+      password: this._auth.password || undefined,
+      invite: this._auth.invite || undefined,
+    });
   }
 
   chat(text, replyTo = null) {

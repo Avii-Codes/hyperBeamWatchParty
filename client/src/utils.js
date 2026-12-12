@@ -21,8 +21,9 @@ export function formatTime(ts) {
 }
 
 // Generate a shareable room URL
-export function getRoomUrl(roomId) {
-  return `${location.origin}${location.pathname}?room=${roomId}`;
+export function getRoomUrl(roomId, inviteToken = null) {
+  const base = `${location.origin}${location.pathname}?room=${encodeURIComponent(roomId)}`;
+  return inviteToken ? `${base}&invite=${encodeURIComponent(inviteToken)}` : base;
 }
 
 // Escape HTML

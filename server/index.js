@@ -5,6 +5,7 @@ import cors from 'cors';
 import { fileURLToPath } from 'url';
 import { dirname, join } from 'path';
 import { existsSync } from 'fs';
+import { createHash, randomBytes } from 'crypto';
 import 'dotenv/config';
 import { searchYouTube, getSuggestions, fetchVideoTitle } from './ytSearch.js';
 import { isCommandOrAiTrigger, handleAiCommand } from './aiAgent.js';
@@ -113,12 +114,13 @@ function getCalculatedYtState(room) {
   }
   return {
     videoId: room.ytState.videoId,
+    title: room.ytState.title || null,
     isPlaying: room.ytState.isPlaying,
     time: Math.max(0, currentTime),
   };
 }
 
-// ─── URL & Input Helpers ──────────────────────────────────────────────────────
+// ─── URL, Auth & Media Helpers ────────────────────────────────────────────────
 
 function getBaseUrl(req) {
   if (process.env.PUBLIC_URL) return process.env.PUBLIC_URL.replace(/\/+$/, '');
@@ -131,8 +133,9 @@ function getBaseUrl(req) {
   return `http://localhost:${PORT}`;
 }
 
-function buildRoomUrl(req, roomId) {
-  return `${getBaseUrl(req)}/?room=${encodeURIComponent(roomId)}`;
+function buildRoomUrl(req, roomId, inviteToken = null) {
+  const base = `${getBaseUrl(req)}/?room=${encodeURIComponent(roomId)}`;
+  return inviteToken ? `${base}&invite=${encodeURIComponent(inviteToken)}` : base;
 }
 
 function extractYoutubeId(input) {
@@ -143,33 +146,169 @@ function extractYoutubeId(input) {
   return match ? match[1] : null;
 }
 
+function hashPassword(password) {
+  if (!password || typeof password !== 'string') return null;
+  return createHash('sha256').update(password).digest('hex');
+}
+
+function generateInviteToken() {
+  return randomBytes(8).toString('hex');
+}
+
+function getRoomAuthFromReq(req) {
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  return {
+    password: req.query.password || req.headers['x-room-password'] || body.password || '',
+    invite: req.query.invite || req.headers['x-room-invite'] || body.invite || '',
+  };
+}
+
+function isRoomAuthorized(room, { password = '', invite = '' } = {}) {
+  if (room.visibility !== 'private') return true;
+  if (invite && room.inviteToken && invite === room.inviteToken) return true;
+  if (password && room.passwordHash && hashPassword(String(password)) === room.passwordHash) return true;
+  return false;
+}
+
+function requireRoomAccess(req, res) {
+  const room = rooms.get(req.params.id);
+  if (!room) {
+    res.status(404).json({ error: 'Room not found or has expired.' });
+    return null;
+  }
+  if (!isRoomAuthorized(room, getRoomAuthFromReq(req))) {
+    res.status(403).json({
+      error: 'This room is private. Enter the password or use an invite link.',
+      requiresAuth: true,
+      isPrivate: true,
+      hasPassword: Boolean(room.passwordHash),
+      id: room.id,
+      name: room.name,
+    });
+    return null;
+  }
+  return room;
+}
+
+function formatDurationSec(sec = 0) {
+  const total = Math.max(0, Math.floor(sec));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const sStr = s < 10 ? `0${s}` : `${s}`;
+  if (h > 0) return `${h}:${m < 10 ? `0${m}` : m}:${sStr}`;
+  return `${m}:${sStr}`;
+}
+
+function buildNowPlaying(room) {
+  const yt = getCalculatedYtState(room);
+  const videoId = yt.videoId || null;
+  return {
+    source: room.source,
+    videoId,
+    title: yt.title || (videoId ? `YouTube (${videoId})` : null),
+    url: videoId ? `https://www.youtube.com/watch?v=${videoId}` : null,
+    thumbnail: videoId ? `https://img.youtube.com/vi/${videoId}/mqdefault.jpg` : null,
+    isPlaying: yt.isPlaying,
+    time: Number(yt.time.toFixed(2)),
+    formattedTime: formatDurationSec(yt.time),
+  };
+}
+
+function formatQueueItem(item) {
+  return {
+    ...item,
+    url: `https://www.youtube.com/watch?v=${item.videoId}`,
+    thumbnail: `https://img.youtube.com/vi/${item.videoId}/default.jpg`,
+  };
+}
+
+function formatMembers(room) {
+  return [...room.users].map(username => ({
+    username,
+    role: room.creator && username === room.creator ? 'host' : 'member',
+  }));
+}
+
+function schedulePublicCleanupIfEmpty(room, delayMs) {
+  if (room.visibility === 'private') return; // Private rooms stay online 24/7
+  if (room.emptyTimeout) clearTimeout(room.emptyTimeout);
+  room.emptyTimeout = setTimeout(async () => {
+    if (room.users.size === 0 && rooms.has(room.id) && room.visibility !== 'private') {
+      await terminateHbSession(room);
+      rooms.delete(room.id);
+      console.log(`[Room] Deleted inactive public room "${room.name}" (${room.id}).`);
+    }
+  }, delayMs);
+}
+
+async function resolveVideoInput({ videoId, youtubeUrl, url, query, title }) {
+  const rawInput = videoId || youtubeUrl || url || '';
+  let resolvedId = extractYoutubeId(rawInput);
+  let resolvedTitle = title ? sanitize(title, 100) : null;
+
+  if (!resolvedId && (query || rawInput)) {
+    const searchQuery = String(query || rawInput).trim();
+    if (searchQuery) {
+      const results = await searchYouTube(searchQuery, 1);
+      if (results && results.length > 0) {
+        resolvedId = results[0].videoId;
+        if (!resolvedTitle) resolvedTitle = sanitize(results[0].title, 100);
+      }
+    }
+  }
+
+  if (resolvedId && !resolvedTitle) {
+    const fetched = await fetchVideoTitle(resolvedId);
+    if (fetched) resolvedTitle = sanitize(fetched, 100);
+  }
+
+  return {
+    videoId: resolvedId,
+    title: resolvedTitle || (resolvedId ? `YouTube (${resolvedId})` : null),
+  };
+}
+
 // ─── REST API ─────────────────────────────────────────────────────────────────
 
 // GET /api/health — health check for Render & external API consumers
 app.get('/api/health', (req, res) => {
+  let publicCount = 0;
+  let privateCount = 0;
+  for (const r of rooms.values()) {
+    if (r.visibility === 'private') privateCount++;
+    else publicCount++;
+  }
   res.json({
     status: 'ok',
     rooms: rooms.size,
+    publicRooms: publicCount,
+    privateRooms: privateCount,
     uptime: Math.floor(process.uptime()),
   });
 });
 
-// GET /api/rooms — list rooms + Hyperbeam slot availability
+// GET /api/rooms — list PUBLIC rooms + Hyperbeam slot availability (private rooms are hidden)
 app.get('/api/rooms', (req, res) => {
   const activeHb = getActiveHbCount();
-  const list = [...rooms.values()].map(r => {
-    const link = buildRoomUrl(req, r.id);
-    return {
-      id: r.id,
-      name: r.name,
-      source: r.source,
-      hasHyperbeam: Boolean(r.sessionId),
-      userCount: r.users.size,
-      createdAt: r.createdAt,
-      url: link,
-      link,
-    };
-  });
+  const list = [...rooms.values()]
+    .filter(r => r.visibility !== 'private')
+    .map(r => {
+      const link = buildRoomUrl(req, r.id);
+      return {
+        id: r.id,
+        name: r.name,
+        visibility: r.visibility,
+        source: r.source,
+        lockSource: Boolean(r.lockSource),
+        hasHyperbeam: Boolean(r.sessionId),
+        userCount: r.users.size,
+        users: [...r.users],
+        createdAt: r.createdAt,
+        url: link,
+        link,
+      };
+    });
   res.json({
     rooms: list,
     hyperbeam: {
@@ -180,8 +319,7 @@ app.get('/api/rooms', (req, res) => {
   });
 });
 
-// POST /api/rooms — create a new room (public API + UI)
-// Supports optional: name, username/creator, source ('drawer'|'youtube'|'hyperbeam'), videoId/youtubeUrl
+// POST /api/rooms — create a public or private room (with optional locked source & initial YouTube video)
 app.post('/api/rooms', async (req, res) => {
   const body = req.body && typeof req.body === 'object' ? req.body : {};
   const roomId = generateId();
@@ -190,10 +328,29 @@ app.post('/api/rooms', async (req, res) => {
   const creator = (body.username && sanitize(body.username, 30)) ||
     (body.creator && sanitize(body.creator, 30)) || null;
 
-  const ytId = extractYoutubeId(body.videoId || body.youtubeUrl || body.url);
-  let source = ['drawer', 'youtube', 'hyperbeam'].includes(body.source)
+  const isPrivate = body.visibility === 'private' || body.isPrivate === true;
+  const visibility = isPrivate ? 'private' : 'public';
+  const rawPassword = typeof body.password === 'string' ? body.password.trim() : '';
+  const passwordHash = isPrivate && rawPassword ? hashPassword(rawPassword) : null;
+  const inviteToken = isPrivate ? generateInviteToken() : null;
+
+  const resolvedMedia = await resolveVideoInput({
+    videoId: body.videoId,
+    youtubeUrl: body.youtubeUrl,
+    url: body.url,
+    query: body.query,
+    title: body.title,
+  });
+
+  const hasInitialVideo = Boolean(resolvedMedia.videoId);
+  const source = ['drawer', 'youtube', 'hyperbeam'].includes(body.source)
     ? body.source
-    : (ytId ? 'youtube' : 'drawer');
+    : (hasInitialVideo ? 'youtube' : 'drawer');
+
+  // Specific rooms (youtube / hyperbeam) lock out the App Drawer by default unless lockSource: false
+  const lockSource = typeof body.lockSource === 'boolean'
+    ? body.lockSource
+    : (source !== 'drawer');
 
   let embedUrl = null;
   let sessionId = null;
@@ -216,17 +373,30 @@ app.post('/api/rooms', async (req, res) => {
     }
   }
 
+  const initialVideoId = resolvedMedia.videoId || '4xDzrJKXOOY';
+  let initialTitle = resolvedMedia.title;
+  if (!initialTitle) {
+    initialTitle = initialVideoId === '4xDzrJKXOOY'
+      ? 'Synthwave Radio — Lofi Girl'
+      : ((await fetchVideoTitle(initialVideoId)) || `YouTube (${initialVideoId})`);
+  }
+
   const room = {
     id: roomId,
     name: roomName,
     creator,
+    visibility,
+    passwordHash,
+    inviteToken,
     source,
+    lockSource,
     embedUrl,
     sessionId,
     adminToken,
     ytState: {
-      videoId: ytId || '4xDzrJKXOOY', // Default: Synthwave Lofi stream
-      isPlaying: false,
+      videoId: initialVideoId,
+      title: initialTitle,
+      isPlaying: hasInitialVideo,
       time: 0,
       lastUpdate: Date.now(),
     },
@@ -237,59 +407,368 @@ app.post('/api/rooms', async (req, res) => {
     emptyTimeout: null,
   };
 
-  // Auto-clean abandoned API-created rooms if nobody joins within 15 minutes
-  room.emptyTimeout = setTimeout(async () => {
-    if (room.users.size === 0 && rooms.has(roomId)) {
-      await terminateHbSession(room);
-      rooms.delete(roomId);
-      console.log(`[Room] Deleted unjoined room "${room.name}" (${roomId}) after 15m.`);
-    }
-  }, 15 * 60 * 1000);
+  // Public rooms auto-clean if unjoined for 15 minutes; private rooms stay online 24/7
+  if (visibility !== 'private') {
+    schedulePublicCleanupIfEmpty(room, 15 * 60 * 1000);
+  }
 
   rooms.set(roomId, room);
-  const link = buildRoomUrl(req, roomId);
-  console.log(`[Room] Created "${room.name}" (${roomId}) [${source}]`);
+  const publicUrl = buildRoomUrl(req, roomId);
+  const inviteUrl = inviteToken ? buildRoomUrl(req, roomId, inviteToken) : publicUrl;
+  const link = isPrivate ? inviteUrl : publicUrl;
+
+  console.log(`[Room] Created ${visibility} "${room.name}" (${roomId}) [${source}${lockSource ? ', locked' : ''}]`);
 
   res.status(201).json({
     id: roomId,
     name: room.name,
     creator: room.creator,
+    visibility: room.visibility,
+    isPrivate,
+    hasPassword: Boolean(passwordHash),
     source: room.source,
+    lockSource: room.lockSource,
     url: link,
     link,
     roomUrl: link,
+    publicUrl,
+    inviteUrl: isPrivate ? inviteUrl : null,
+    inviteToken,
     embedUrl: room.embedUrl,
+    nowPlaying: buildNowPlaying(room),
+    ytState: getCalculatedYtState(room),
     createdAt: room.createdAt,
+  });
+});
+
+// POST /api/rooms/:id/verify — verify password or invite token for a private room
+app.post('/api/rooms/:id/verify', (req, res) => {
+  const room = rooms.get(req.params.id);
+  if (!room) return res.status(404).json({ error: 'Room not found or has expired.' });
+
+  const { password, invite } = getRoomAuthFromReq(req);
+  if (!isRoomAuthorized(room, { password, invite })) {
+    return res.status(403).json({
+      authorized: false,
+      error: 'Incorrect password or invalid invite link.',
+    });
+  }
+
+  const inviteUrl = room.inviteToken ? buildRoomUrl(req, room.id, room.inviteToken) : buildRoomUrl(req, room.id);
+  res.json({
+    authorized: true,
+    id: room.id,
+    name: room.name,
+    inviteToken: room.inviteToken,
+    inviteUrl,
   });
 });
 
 // GET /api/rooms/:id — get full room info + live slot availability
 app.get('/api/rooms/:id', (req, res) => {
-  const room = rooms.get(req.params.id);
-  if (!room) return res.status(404).json({ error: 'Room not found or has expired.' });
+  const room = requireRoomAccess(req, res);
+  if (!room) return;
 
   const activeHb = getActiveHbCount();
-  const link = buildRoomUrl(req, room.id);
+  const link = buildRoomUrl(req, room.id, room.visibility === 'private' ? room.inviteToken : null);
   res.json({
     id: room.id,
     name: room.name,
     creator: room.creator || null,
+    visibility: room.visibility,
+    isPrivate: room.visibility === 'private',
+    hasPassword: Boolean(room.passwordHash),
     source: room.source,
+    lockSource: Boolean(room.lockSource),
     url: link,
     link,
     embedUrl: room.embedUrl,
     userCount: room.users.size,
     users: [...room.users],
+    members: formatMembers(room),
     createdAt: room.createdAt,
     messages: room.messages.slice(-50),
-    queue: room.queue || [],
+    queue: (room.queue || []).map(formatQueueItem),
+    nowPlaying: buildNowPlaying(room),
     ytState: getCalculatedYtState(room),
     hyperbeam: {
       active: activeHb,
       max: MAX_HB_SESSIONS,
       available: Math.max(0, MAX_HB_SESSIONS - activeHb),
-      canSwitchToHb: Boolean(room.sessionId) || activeHb < MAX_HB_SESSIONS,
+      canSwitchToHb: !room.lockSource && (Boolean(room.sessionId) || activeHb < MAX_HB_SESSIONS),
     },
+  });
+});
+
+// GET /api/rooms/:id/users — list connected users & roles (Discord bot friendly)
+app.get('/api/rooms/:id/users', (req, res) => {
+  const room = requireRoomAccess(req, res);
+  if (!room) return;
+
+  res.json({
+    roomId: room.id,
+    name: room.name,
+    visibility: room.visibility,
+    userCount: room.users.size,
+    users: [...room.users],
+    members: formatMembers(room),
+  });
+});
+
+// GET /api/rooms/:id/now-playing — current playback & video metadata
+app.get('/api/rooms/:id/now-playing', (req, res) => {
+  const room = requireRoomAccess(req, res);
+  if (!room) return;
+
+  res.json({
+    roomId: room.id,
+    name: room.name,
+    source: room.source,
+    nowPlaying: buildNowPlaying(room),
+    ytState: getCalculatedYtState(room),
+  });
+});
+
+// GET /api/rooms/:id/queue — view room queue + now playing
+app.get('/api/rooms/:id/queue', (req, res) => {
+  const room = requireRoomAccess(req, res);
+  if (!room) return;
+
+  const queue = (room.queue || []).map(formatQueueItem);
+  res.json({
+    roomId: room.id,
+    name: room.name,
+    count: queue.length,
+    nowPlaying: buildNowPlaying(room),
+    queue,
+  });
+});
+
+// POST /api/rooms/:id/queue — add a video (URL, videoId, or search query) to queue
+app.post('/api/rooms/:id/queue', async (req, res) => {
+  const room = requireRoomAccess(req, res);
+  if (!room) return;
+
+  if (room.source !== 'youtube') {
+    return res.status(409).json({
+      error: `Room is currently in "${room.source}" mode. Switch to "youtube" mode first.`,
+    });
+  }
+
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const resolved = await resolveVideoInput({
+    videoId: body.videoId,
+    youtubeUrl: body.youtubeUrl,
+    url: body.url,
+    query: body.query,
+    title: body.title,
+  });
+
+  if (!resolved.videoId) {
+    return res.status(400).json({
+      error: 'Provide a valid youtubeUrl, videoId, or search query.',
+    });
+  }
+
+  const addedBy = sanitize(body.username || body.addedBy || 'API', 30) || 'API';
+  if (!room.queue) room.queue = [];
+
+  const item = {
+    id: generateId(),
+    videoId: resolved.videoId,
+    title: resolved.title,
+    addedBy,
+  };
+  room.queue.push(item);
+
+  broadcastToRoom(room.id, {
+    type: 'yt_queue_update',
+    queue: room.queue,
+    addedItem: item,
+    username: addedBy,
+  });
+  addSystemMessage(room, `${addedBy} added "${item.title}" to queue 📋`);
+
+  res.status(201).json({
+    success: true,
+    addedItem: formatQueueItem(item),
+    count: room.queue.length,
+    queue: room.queue.map(formatQueueItem),
+    nowPlaying: buildNowPlaying(room),
+  });
+});
+
+// DELETE /api/rooms/:id/queue — clear entire queue
+app.delete('/api/rooms/:id/queue', (req, res) => {
+  const room = requireRoomAccess(req, res);
+  if (!room) return;
+
+  const actor = sanitize(req.query.username || req.body?.username || 'API', 30) || 'API';
+  room.queue = [];
+  broadcastToRoom(room.id, {
+    type: 'yt_queue_update',
+    queue: room.queue,
+    username: actor,
+  });
+  addSystemMessage(room, `${actor} cleared the queue 🗑️`);
+
+  res.json({ success: true, count: 0, queue: [] });
+});
+
+// DELETE /api/rooms/:id/queue/:itemId — remove one item from queue
+app.delete('/api/rooms/:id/queue/:itemId', (req, res) => {
+  const room = requireRoomAccess(req, res);
+  if (!room) return;
+
+  if (!room.queue) room.queue = [];
+  const idx = room.queue.findIndex(q => q.id === req.params.itemId);
+  if (idx === -1) {
+    return res.status(404).json({ error: 'Queue item not found.' });
+  }
+
+  const [removed] = room.queue.splice(idx, 1);
+  const actor = sanitize(req.query.username || req.body?.username || 'API', 30) || 'API';
+  broadcastToRoom(room.id, {
+    type: 'yt_queue_update',
+    queue: room.queue,
+    username: actor,
+  });
+
+  res.json({
+    success: true,
+    removedItem: formatQueueItem(removed),
+    count: room.queue.length,
+    queue: room.queue.map(formatQueueItem),
+  });
+});
+
+// POST /api/rooms/:id/playback — control YouTube playback via API (play, pause, toggle, seek, skip/next, load/change_video)
+app.post('/api/rooms/:id/playback', async (req, res) => {
+  const room = requireRoomAccess(req, res);
+  if (!room) return;
+
+  if (room.source !== 'youtube') {
+    return res.status(409).json({
+      error: `Playback control is only available in "youtube" mode (current: "${room.source}").`,
+    });
+  }
+
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const action = String(body.action || '').toLowerCase().trim();
+  const actor = sanitize(body.username || 'API', 30) || 'API';
+  const calculated = getCalculatedYtState(room);
+
+  if (action === 'play' || action === 'resume') {
+    const targetTime = typeof body.time === 'number' ? Math.max(0, body.time) : calculated.time;
+    room.ytState.isPlaying = true;
+    room.ytState.time = targetTime;
+    room.ytState.lastUpdate = Date.now();
+    broadcastToRoom(room.id, {
+      type: 'yt_sync',
+      action: 'play',
+      time: targetTime,
+      username: actor,
+    });
+    addSystemMessage(room, `${actor} resumed playback ▶️`);
+  } else if (action === 'pause') {
+    const targetTime = typeof body.time === 'number' ? Math.max(0, body.time) : calculated.time;
+    room.ytState.isPlaying = false;
+    room.ytState.time = targetTime;
+    room.ytState.lastUpdate = Date.now();
+    broadcastToRoom(room.id, {
+      type: 'yt_sync',
+      action: 'pause',
+      time: targetTime,
+      username: actor,
+    });
+    addSystemMessage(room, `${actor} paused playback ⏸️`);
+  } else if (action === 'toggle') {
+    const nextPlaying = !calculated.isPlaying;
+    room.ytState.isPlaying = nextPlaying;
+    room.ytState.time = calculated.time;
+    room.ytState.lastUpdate = Date.now();
+    broadcastToRoom(room.id, {
+      type: 'yt_sync',
+      action: nextPlaying ? 'play' : 'pause',
+      time: calculated.time,
+      username: actor,
+    });
+    addSystemMessage(room, `${actor} ${nextPlaying ? 'resumed ▶️' : 'paused ⏸️'}`);
+  } else if (action === 'seek') {
+    if (typeof body.time !== 'number' || Number.isNaN(body.time)) {
+      return res.status(400).json({ error: 'Numeric "time" (in seconds) is required for seek.' });
+    }
+    const seekTime = Math.max(0, body.time);
+    const shouldResume = typeof body.isPlaying === 'boolean' ? body.isPlaying : calculated.isPlaying;
+    room.ytState.time = seekTime;
+    room.ytState.isPlaying = shouldResume;
+    room.ytState.lastUpdate = Date.now();
+    broadcastToRoom(room.id, {
+      type: 'yt_sync',
+      action: 'seek',
+      time: seekTime,
+      wasPlaying: shouldResume,
+      username: actor,
+    });
+  } else if (action === 'skip' || action === 'next') {
+    if (!room.queue || room.queue.length === 0) {
+      return res.status(400).json({ error: 'Queue is empty. Nothing to skip to.' });
+    }
+    const nextItem = room.queue.shift();
+    room.ytState.videoId = nextItem.videoId;
+    room.ytState.title = nextItem.title;
+    room.ytState.time = 0;
+    room.ytState.isPlaying = true;
+    room.ytState.lastUpdate = Date.now();
+
+    broadcastToRoom(room.id, {
+      type: 'yt_sync',
+      action: 'change_video',
+      videoId: nextItem.videoId,
+      username: actor,
+    });
+    broadcastToRoom(room.id, {
+      type: 'yt_queue_update',
+      queue: room.queue,
+      username: actor,
+    });
+    addSystemMessage(room, `${actor} skipped to "${nextItem.title}" ⏭️`);
+  } else if (action === 'change_video' || action === 'load') {
+    const resolved = await resolveVideoInput({
+      videoId: body.videoId,
+      youtubeUrl: body.youtubeUrl,
+      url: body.url,
+      query: body.query,
+      title: body.title,
+    });
+    if (!resolved.videoId) {
+      return res.status(400).json({ error: 'Provide a valid youtubeUrl, videoId, or query.' });
+    }
+    room.ytState.videoId = resolved.videoId;
+    room.ytState.title = resolved.title;
+    room.ytState.time = 0;
+    room.ytState.isPlaying = true;
+    room.ytState.lastUpdate = Date.now();
+
+    broadcastToRoom(room.id, {
+      type: 'yt_sync',
+      action: 'change_video',
+      videoId: resolved.videoId,
+      username: actor,
+    });
+    addSystemMessage(room, `${actor} loaded "${resolved.title}" 🎬`);
+  } else {
+    return res.status(400).json({
+      error: 'Invalid action. Supported actions: play, pause, resume, toggle, seek, skip, next, change_video, load.',
+    });
+  }
+
+  res.json({
+    success: true,
+    action,
+    nowPlaying: buildNowPlaying(room),
+    ytState: getCalculatedYtState(room),
+    queue: (room.queue || []).map(formatQueueItem),
   });
 });
 
@@ -320,10 +799,18 @@ app.get('/api/yt/suggest', async (req, res) => {
 
 // POST /api/rooms/:id/switch-mode — select YouTube, Hyperbeam, or return to App Drawer
 app.post('/api/rooms/:id/switch-mode', async (req, res) => {
-  const room = rooms.get(req.params.id);
-  if (!room) return res.status(404).json({ error: 'Room not found.' });
+  const room = requireRoomAccess(req, res);
+  if (!room) return;
 
-  const targetSource = req.body.source; // 'hyperbeam' | 'youtube' | 'drawer'
+  const targetSource = req.body?.source; // 'hyperbeam' | 'youtube' | 'drawer'
+
+  if (room.lockSource && targetSource !== room.source) {
+    return res.status(403).json({
+      error: `This room is locked to "${room.source}" mode. App Drawer and mode switching are disabled.`,
+      lockSource: true,
+      source: room.source,
+    });
+  }
 
   if (targetSource === room.source) {
     const activeHb = getActiveHbCount();
@@ -438,6 +925,14 @@ wss.on('connection', (ws, req) => {
           return;
         }
 
+        if (!isRoomAuthorized(room, { password: msg.password || '', invite: msg.invite || '' })) {
+          ws.send(JSON.stringify({
+            type: 'auth_required',
+            message: 'Password or valid invite link required to join this private room.',
+          }));
+          return;
+        }
+
         // Cancel inactive room deletion timer if active
         if (room.emptyTimeout) {
           clearTimeout(room.emptyTimeout);
@@ -465,6 +960,8 @@ wss.on('connection', (ws, req) => {
           type: 'history',
           messages: room.messages.slice(-50),
           source: room.source,
+          lockSource: Boolean(room.lockSource),
+          visibility: room.visibility,
           embedUrl: room.embedUrl,
           ytState: getCalculatedYtState(room),
           queue: room.queue || [],
@@ -554,6 +1051,7 @@ wss.on('connection', (ws, req) => {
           const cleanVid = sanitize(videoId, 64);
           if (!cleanVid) return;
           room.ytState.videoId = cleanVid;
+          room.ytState.title = (await fetchVideoTitle(cleanVid)) || `YouTube (${cleanVid})`;
           room.ytState.time = 0;
           room.ytState.isPlaying = true;
           room.ytState.lastUpdate = Date.now();
@@ -651,6 +1149,7 @@ wss.on('connection', (ws, req) => {
             room.lastQueueAdvance = Date.now();
             const nextItem = room.queue.shift();
             room.ytState.videoId = nextItem.videoId;
+            room.ytState.title = nextItem.title || `YouTube (${nextItem.videoId})`;
             room.ytState.time = 0;
             room.ytState.isPlaying = true;
             room.ytState.lastUpdate = Date.now();
@@ -673,6 +1172,7 @@ wss.on('connection', (ws, req) => {
           if (index !== -1) {
             const [item] = room.queue.splice(index, 1);
             room.ytState.videoId = item.videoId;
+            room.ytState.title = item.title || `YouTube (${item.videoId})`;
             room.ytState.time = 0;
             room.ytState.isPlaying = true;
             room.ytState.lastUpdate = Date.now();
@@ -733,17 +1233,14 @@ wss.on('connection', (ws, req) => {
             });
             console.log(`[WS] ${client.username} left "${room.name}" (${room.users.size} remaining)`);
 
-            // If room is now empty, schedule auto-deletion in 5 minutes
+            // If public room is now empty, schedule auto-deletion in 5 minutes (private rooms stay online 24/7)
             if (room.users.size === 0) {
-              console.log(`[Room] "${room.name}" is now empty. Auto-cleanup scheduled in 5 minutes.`);
-              if (room.emptyTimeout) clearTimeout(room.emptyTimeout);
-              room.emptyTimeout = setTimeout(async () => {
-                if (room.users.size === 0) {
-                  await terminateHbSession(room);
-                  rooms.delete(room.id);
-                  console.log(`[Room] Deleted inactive room "${room.name}" and released resources.`);
-                }
-              }, 5 * 60 * 1000);
+              if (room.visibility === 'private') {
+                console.log(`[Room] Private room "${room.name}" (${room.id}) is empty — staying online 24/7.`);
+              } else {
+                console.log(`[Room] "${room.name}" is now empty. Auto-cleanup scheduled in 5 minutes.`);
+                schedulePublicCleanupIfEmpty(room, 5 * 60 * 1000);
+              }
             }
           }
         }, 3500);

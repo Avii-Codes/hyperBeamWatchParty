@@ -43,12 +43,35 @@ function getUrlRoom() {
   return new URL(location.href).searchParams.get('room');
 }
 
-function navigate(view, roomId = null) {
+function getUrlInvite() {
+  return new URL(location.href).searchParams.get('invite');
+}
+
+function getStoredRoomAuth(roomId) {
+  const urlInvite = getUrlInvite();
+  if (urlInvite) return { invite: urlInvite };
+  try {
+    const raw = sessionStorage.getItem(`wb_room_auth_${roomId}`);
+    if (raw) return JSON.parse(raw);
+  } catch {}
+  return {};
+}
+
+function setStoredRoomAuth(roomId, auth) {
+  try {
+    sessionStorage.setItem(`wb_room_auth_${roomId}`, JSON.stringify(auth || {}));
+  } catch {}
+}
+
+function navigate(view, roomId = null, inviteToken = null) {
   const url = new URL(location.href);
   if (view === 'room' && roomId) {
     url.searchParams.set('room', roomId);
+    if (inviteToken) url.searchParams.set('invite', inviteToken);
+    else url.searchParams.delete('invite');
   } else {
     url.searchParams.delete('room');
+    url.searchParams.delete('invite');
   }
   history.pushState({ view, roomId }, '', url);
   render(view, roomId);
@@ -62,13 +85,19 @@ window.addEventListener('popstate', (e) => {
 
 // ─── API helpers ──────────────────────────────────────────────────────────────
 async function api(path, opts = {}) {
+  const { headers: customHeaders, body, ...rest } = opts;
   const res = await fetch('/api' + path, {
-    headers: { 'Content-Type': 'application/json' },
-    ...opts,
-    body: opts.body ? JSON.stringify(opts.body) : undefined,
+    ...rest,
+    headers: { 'Content-Type': 'application/json', ...(customHeaders || {}) },
+    body: body ? JSON.stringify(body) : undefined,
   });
   const data = await res.json();
-  if (!res.ok) throw new Error(data.error || 'Unknown error');
+  if (!res.ok) {
+    const err = new Error(data.error || 'Unknown error');
+    err.status = res.status;
+    err.data = data;
+    throw err;
+  }
   return data;
 }
 
@@ -355,11 +384,33 @@ function showCreateRoomModal() {
 
   const backdrop = showModal(`
     <div class="modal-title">🎬 Create a Room</div>
-    <div class="modal-desc">Give your watch party a name. Once inside, you can launch YouTube Sync or Hyperbeam anytime.</div>
+    <div class="modal-desc">Choose visibility and room mode. Private rooms stay online 24/7 and can be joined via password or invite link.</div>
     
     <div class="form-group">
       <label class="form-label" for="inp-room-name">Room Name</label>
       <input class="form-input" id="inp-room-name" type="text" placeholder="e.g. Movie Night" maxlength="40" autocomplete="off" />
+    </div>
+
+    <div class="form-group" style="margin-top:12px">
+      <label class="form-label">Visibility</label>
+      <div class="modal-seg-group" id="seg-visibility">
+        <button type="button" class="modal-seg-btn active" data-val="public">🌐 Public</button>
+        <button type="button" class="modal-seg-btn" data-val="private">🔒 Private (24/7)</button>
+      </div>
+    </div>
+
+    <div class="form-group hidden" id="grp-room-password" style="margin-top:12px">
+      <label class="form-label" for="inp-room-password">Room Password <span class="text-dim">(optional if using invite link)</span></label>
+      <input class="form-input" id="inp-room-password" type="password" placeholder="Enter a password for guests" maxlength="64" autocomplete="new-password" />
+    </div>
+
+    <div class="form-group" style="margin-top:12px">
+      <label class="form-label">Room Mode</label>
+      <div class="modal-seg-group" id="seg-source">
+        <button type="button" class="modal-seg-btn active" data-val="drawer">📱 Launcher</button>
+        <button type="button" class="modal-seg-btn" data-val="youtube">▶️ YouTube Only</button>
+        <button type="button" class="modal-seg-btn ${isHbFull ? 'disabled' : ''}" data-val="hyperbeam" ${isHbFull ? 'disabled title="All Hyperbeam slots are in use"' : ''}>🌐 Browser</button>
+      </div>
     </div>
 
     ${isHbFull ? `
@@ -380,17 +431,49 @@ function showCreateRoomModal() {
     </div>
   `);
 
+  let selectedVisibility = 'public';
+  let selectedSource = 'drawer';
+
+  const visBtns = backdrop.querySelectorAll('#seg-visibility .modal-seg-btn');
+  const pwdGrp = backdrop.querySelector('#grp-room-password');
+  visBtns.forEach(b => {
+    b.onclick = () => {
+      visBtns.forEach(x => x.classList.remove('active'));
+      b.classList.add('active');
+      selectedVisibility = b.dataset.val;
+      pwdGrp.classList.toggle('hidden', selectedVisibility !== 'private');
+    };
+  });
+
+  const srcBtns = backdrop.querySelectorAll('#seg-source .modal-seg-btn');
+  srcBtns.forEach(b => {
+    b.onclick = () => {
+      if (b.disabled) return;
+      srcBtns.forEach(x => x.classList.remove('active'));
+      b.classList.add('active');
+      selectedSource = b.dataset.val;
+    };
+  });
+
   const inp = backdrop.querySelector('#inp-room-name');
+  const pwdInp = backdrop.querySelector('#inp-room-password');
   inp.focus();
 
+  const submitCreate = () => createRoom(backdrop, inp, {
+    visibility: selectedVisibility,
+    password: pwdInp?.value || '',
+    source: selectedSource,
+    lockSource: selectedSource !== 'drawer',
+  });
+
   backdrop.querySelector('#modal-cancel').onclick = () => backdrop.remove();
-  backdrop.querySelector('#modal-create').onclick = () => createRoom(backdrop, inp);
+  backdrop.querySelector('#modal-create').onclick = submitCreate;
   inp.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') createRoom(backdrop, inp);
+    if (e.key === 'Enter') submitCreate();
   });
 }
 
-async function createRoom(backdrop, inp) {
+async function createRoom(backdrop, inp, opts = {}) {
   const name = inp.value.trim();
   if (!name) { inp.focus(); return; }
 
@@ -399,10 +482,23 @@ async function createRoom(backdrop, inp) {
   backdrop.querySelector('#create-btn-text').textContent = 'Creating…';
 
   try {
-    const { id } = await api('/rooms', { method: 'POST', body: { name, username: getUsername() } });
+    const created = await api('/rooms', {
+      method: 'POST',
+      body: {
+        name,
+        username: getUsername(),
+        visibility: opts.visibility || 'public',
+        password: opts.password || undefined,
+        source: opts.source || 'drawer',
+        lockSource: Boolean(opts.lockSource),
+      },
+    });
+    if (created.inviteToken) {
+      setStoredRoomAuth(created.id, { invite: created.inviteToken });
+    }
     backdrop.remove();
     toast('Room created! Joining now…', 'success');
-    navigate('room', id);
+    navigate('room', created.id, created.inviteToken || null);
   } catch (err) {
     toast(err.message, 'error');
     btn.disabled = false;
@@ -432,13 +528,16 @@ function showJoinModal() {
     const val = inp.value.trim();
     if (!val) return;
     let roomId = val;
+    let invite = null;
     try {
       const url = new URL(val);
       roomId = url.searchParams.get('room') || val;
+      invite = url.searchParams.get('invite');
     } catch {}
     if (!roomId) return;
+    if (invite) setStoredRoomAuth(roomId, { invite });
     backdrop.remove();
-    ensureUsername(() => navigate('room', roomId));
+    ensureUsername(() => navigate('room', roomId, invite));
   };
   inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') backdrop.querySelector('#modal-join').click(); });
 }
@@ -1136,7 +1235,8 @@ async function initRoom(roomId) {
 
   // Members invite button -> native share or direct copy
   document.getElementById('btn-members-invite')?.addEventListener('click', () => {
-    const url = getRoomUrl(roomId);
+    const auth = getStoredRoomAuth(roomId);
+    const url = getRoomUrl(roomId, auth.invite || currentRoom?.inviteToken || null);
     handleInviteShare(url);
   });
 
@@ -1383,7 +1483,8 @@ async function initRoom(roomId) {
 
   // ── Add Member / Invite button ──
   document.getElementById('btn-invite-member')?.addEventListener('click', () => {
-    const url = getRoomUrl(roomId);
+    const auth = getStoredRoomAuth(roomId);
+    const url = getRoomUrl(roomId, auth.invite || currentRoom?.inviteToken || null);
     handleInviteShare(url);
   });
 
@@ -1597,10 +1698,20 @@ async function initRoom(roomId) {
   // ── Mode Switcher Logic ──
   async function switchToMode(targetSource) {
     if (!currentRoom) return;
+    if (currentRoom.lockSource && targetSource !== currentRoom.source) {
+      toast(`This room is locked to ${currentRoom.source === 'youtube' ? 'YouTube' : 'Browser'} mode.`, 'info');
+      return;
+    }
+
+    const auth = getStoredRoomAuth(roomId);
+    const authHeaders = {};
+    if (auth.invite) authHeaders['x-room-invite'] = auth.invite;
+    if (auth.password) authHeaders['x-room-password'] = auth.password;
 
     try {
       const res = await api(`/rooms/${roomId}/switch-mode`, {
         method: 'POST',
+        headers: authHeaders,
         body: { source: targetSource },
       });
       currentRoom.source = res.source;
@@ -1617,6 +1728,10 @@ async function initRoom(roomId) {
 
   function applyViewMode(source) {
     const drawer = document.getElementById('app-drawer');
+    const drawerBtn = document.getElementById('btn-bar-drawer');
+    if (drawerBtn) {
+      drawerBtn.classList.toggle('hidden', Boolean(currentRoom?.lockSource));
+    }
     const hbIframe = document.getElementById('hb-iframe');
     const hbLoading = document.getElementById('hb-loading');
     const ytPlayerContainer = document.getElementById('yt-player-container');
@@ -2164,16 +2279,93 @@ async function initRoom(roomId) {
     }
   }
 
+  function promptPrivateRoomPassword(roomName) {
+    return new Promise((resolve) => {
+      const backdrop = showModal(`
+        <div class="modal-title">🔒 Private Room</div>
+        <div class="modal-desc"><strong>${escHtml(roomName || 'This room')}</strong> is private. Enter the room password or use an invite link to join.</div>
+        <div class="form-group">
+          <label class="form-label" for="inp-private-pwd">Room Password</label>
+          <input class="form-input" id="inp-private-pwd" type="password" placeholder="Enter password…" autocomplete="current-password" />
+        </div>
+        <div class="modal-actions">
+          <button class="btn btn-ghost" id="modal-cancel">Back</button>
+          <button class="btn btn-primary" id="modal-unlock">Unlock Room</button>
+        </div>
+      `);
+
+      const inp = backdrop.querySelector('#inp-private-pwd');
+      const unlockBtn = backdrop.querySelector('#modal-unlock');
+      inp.focus();
+
+      backdrop.querySelector('#modal-cancel').onclick = () => {
+        backdrop.remove();
+        resolve(null);
+      };
+
+      const attemptUnlock = async () => {
+        const pwd = inp.value;
+        if (!pwd) { inp.focus(); return; }
+        unlockBtn.disabled = true;
+        unlockBtn.textContent = 'Checking…';
+        try {
+          const v = await api(`/rooms/${roomId}/verify`, {
+            method: 'POST',
+            body: { password: pwd },
+          });
+          backdrop.remove();
+          resolve({ password: pwd, invite: v.inviteToken || null });
+        } catch (e) {
+          toast(e.message || 'Incorrect password', 'error');
+          unlockBtn.disabled = false;
+          unlockBtn.textContent = 'Unlock Room';
+          inp.select();
+        }
+      };
+
+      unlockBtn.onclick = attemptUnlock;
+      inp.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') attemptUnlock();
+      });
+    });
+  }
+
   // ── Load room data & connect ──
   try {
-    const room = await api(`/rooms/${roomId}`);
+    let roomAuth = getStoredRoomAuth(roomId);
+    const buildAuthHeaders = (auth) => {
+      const h = {};
+      if (auth?.invite) h['x-room-invite'] = auth.invite;
+      if (auth?.password) h['x-room-password'] = auth.password;
+      return h;
+    };
+
+    let room;
+    try {
+      room = await api(`/rooms/${roomId}`, { headers: buildAuthHeaders(roomAuth) });
+    } catch (firstErr) {
+      if (firstErr.status === 403 && firstErr.data?.requiresAuth) {
+        const unlocked = await promptPrivateRoomPassword(firstErr.data.name);
+        if (!unlocked) {
+          navigate('home');
+          return;
+        }
+        roomAuth = unlocked;
+        setStoredRoomAuth(roomId, roomAuth);
+        room = await api(`/rooms/${roomId}`, { headers: buildAuthHeaders(roomAuth) });
+      } else {
+        throw firstErr;
+      }
+    }
+
     currentRoom = room;
+    if (roomAuth.invite) currentRoom.inviteToken = roomAuth.invite;
 
     const titleEl = document.getElementById('room-title');
     if (titleEl) {
       const capName = room.name ? (room.name.charAt(0).toUpperCase() + room.name.slice(1)) : 'Room';
-      titleEl.textContent = capName;
-      titleEl.title = `Room: ${capName}`;
+      titleEl.textContent = room.isPrivate ? `🔒 ${capName}` : capName;
+      titleEl.title = `Room: ${capName}${room.isPrivate ? ' (Private 24/7)' : ''}`;
     }
     document.title = `${room.name} — WatchBeam`;
 
@@ -2193,6 +2385,7 @@ async function initRoom(roomId) {
       onHistory: (msg) => {
         const sourceChanged = currentRoom.source !== msg.source;
         currentRoom.source = msg.source;
+        if (typeof msg.lockSource === 'boolean') currentRoom.lockSource = msg.lockSource;
         if (msg.embedUrl) currentRoom.embedUrl = msg.embedUrl;
         if (msg.ytState) currentRoom.ytState = msg.ytState;
         if (msg.queue) currentRoom.queue = msg.queue;
@@ -2203,6 +2396,8 @@ async function initRoom(roomId) {
         if (sourceChanged) {
           applyViewMode(msg.source);
         } else {
+          const drawerBtn = document.getElementById('btn-bar-drawer');
+          if (drawerBtn) drawerBtn.classList.toggle('hidden', Boolean(currentRoom?.lockSource));
           updateDrawerCardLook();
         }
       },
@@ -2218,7 +2413,7 @@ async function initRoom(roomId) {
         updateQueueBadge();
         renderEmbeddedQueue();
       },
-    });
+    }, roomAuth);
 
   } catch (err) {
     toast(err.message, 'error');
@@ -2226,7 +2421,7 @@ async function initRoom(roomId) {
   }
 }
 
-function connectSocket(roomId, extraHandlers = {}) {
+function connectSocket(roomId, extraHandlers = {}, roomAuth = {}) {
   const username = getUsername();
 
   roomSocket = new RoomSocket({
@@ -2300,7 +2495,7 @@ function connectSocket(roomId, extraHandlers = {}) {
 
   roomSocket.connect()
     .then(() => {
-      roomSocket.join(roomId, username);
+      roomSocket.join(roomId, username, roomAuth);
     })
     .catch(() => {
       toast('Could not connect to chat server.', 'error');
