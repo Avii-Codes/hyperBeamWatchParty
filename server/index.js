@@ -14,6 +14,7 @@ const __dirname = dirname(__filename);
 const clientDistPath = join(__dirname, '../client/dist');
 
 const app = express();
+app.set('trust proxy', 1); // Respect X-Forwarded-Proto / X-Forwarded-Host on Render
 const server = createServer(app);
 // Only handle WS upgrades on the /ws path so it doesn't conflict with Vite HMR
 const wss = new WebSocketServer({ noServer: true });
@@ -117,19 +118,58 @@ function getCalculatedYtState(room) {
   };
 }
 
+// ─── URL & Input Helpers ──────────────────────────────────────────────────────
+
+function getBaseUrl(req) {
+  if (process.env.PUBLIC_URL) return process.env.PUBLIC_URL.replace(/\/+$/, '');
+  const host = req.get('x-forwarded-host') || req.get('host');
+  if (host) {
+    const proto = (req.headers['x-forwarded-proto'] || req.protocol || 'http').split(',')[0].trim();
+    return `${proto}://${host}`;
+  }
+  if (process.env.RENDER_EXTERNAL_URL) return process.env.RENDER_EXTERNAL_URL.replace(/\/+$/, '');
+  return `http://localhost:${PORT}`;
+}
+
+function buildRoomUrl(req, roomId) {
+  return `${getBaseUrl(req)}/?room=${encodeURIComponent(roomId)}`;
+}
+
+function extractYoutubeId(input) {
+  if (!input || typeof input !== 'string') return null;
+  const trimmed = input.trim();
+  if (/^[a-zA-Z0-9_-]{11}$/.test(trimmed)) return trimmed;
+  const match = trimmed.match(/(?:youtube\.com\/(?:watch\?.*v=|embed\/|shorts\/|live\/)|youtu\.be\/)([a-zA-Z0-9_-]{11})/);
+  return match ? match[1] : null;
+}
+
 // ─── REST API ─────────────────────────────────────────────────────────────────
+
+// GET /api/health — health check for Render & external API consumers
+app.get('/api/health', (req, res) => {
+  res.json({
+    status: 'ok',
+    rooms: rooms.size,
+    uptime: Math.floor(process.uptime()),
+  });
+});
 
 // GET /api/rooms — list rooms + Hyperbeam slot availability
 app.get('/api/rooms', (req, res) => {
   const activeHb = getActiveHbCount();
-  const list = [...rooms.values()].map(r => ({
-    id: r.id,
-    name: r.name,
-    source: r.source,
-    hasHyperbeam: Boolean(r.sessionId),
-    userCount: r.users.size,
-    createdAt: r.createdAt,
-  }));
+  const list = [...rooms.values()].map(r => {
+    const link = buildRoomUrl(req, r.id);
+    return {
+      id: r.id,
+      name: r.name,
+      source: r.source,
+      hasHyperbeam: Boolean(r.sessionId),
+      userCount: r.users.size,
+      createdAt: r.createdAt,
+      url: link,
+      link,
+    };
+  });
   res.json({
     rooms: list,
     hyperbeam: {
@@ -140,24 +180,52 @@ app.get('/api/rooms', (req, res) => {
   });
 });
 
-// POST /api/rooms — create a new room (no source chosen upfront; starts in drawer/launcher)
+// POST /api/rooms — create a new room (public API + UI)
+// Supports optional: name, username/creator, source ('drawer'|'youtube'|'hyperbeam'), videoId/youtubeUrl
 app.post('/api/rooms', async (req, res) => {
-  const { name } = req.body;
-  if (!name || name.trim().length === 0) {
-    return res.status(400).json({ error: 'Room name is required.' });
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const roomId = generateId();
+  const rawName = typeof body.name === 'string' ? body.name.trim() : '';
+  const roomName = (rawName ? sanitize(rawName, 40) : '') || `Watch Party (${roomId})`;
+  const creator = (body.username && sanitize(body.username, 30)) ||
+    (body.creator && sanitize(body.creator, 30)) || null;
+
+  const ytId = extractYoutubeId(body.videoId || body.youtubeUrl || body.url);
+  let source = ['drawer', 'youtube', 'hyperbeam'].includes(body.source)
+    ? body.source
+    : (ytId ? 'youtube' : 'drawer');
+
+  let embedUrl = null;
+  let sessionId = null;
+  let adminToken = null;
+
+  if (source === 'hyperbeam') {
+    const activeHb = getActiveHbCount();
+    if (activeHb >= MAX_HB_SESSIONS) {
+      return res.status(429).json({
+        error: `All ${MAX_HB_SESSIONS} Hyperbeam browser slots are currently in use.`,
+      });
+    }
+    try {
+      const hb = await createHbSession();
+      sessionId = hb.session_id;
+      embedUrl = hb.embed_url;
+      adminToken = hb.admin_token;
+    } catch (err) {
+      return res.status(500).json({ error: err.message });
+    }
   }
 
-  const roomId = generateId();
   const room = {
     id: roomId,
-    name: name.trim().slice(0, 40),
-    creator: (req.body.username && sanitize(req.body.username, 30)) || null,
-    source: 'drawer', // Starts in App Drawer so user selects YouTube or Hyperbeam inside room!
-    embedUrl: null,
-    sessionId: null,
-    adminToken: null,
+    name: roomName,
+    creator,
+    source,
+    embedUrl,
+    sessionId,
+    adminToken,
     ytState: {
-      videoId: '4xDzrJKXOOY', // Default: Synthwave Lofi stream
+      videoId: ytId || '4xDzrJKXOOY', // Default: Synthwave Lofi stream
       isPlaying: false,
       time: 0,
       lastUpdate: Date.now(),
@@ -169,14 +237,29 @@ app.post('/api/rooms', async (req, res) => {
     emptyTimeout: null,
   };
 
-  rooms.set(roomId, room);
-  console.log(`[Room] Created "${room.name}" (${roomId})`);
+  // Auto-clean abandoned API-created rooms if nobody joins within 15 minutes
+  room.emptyTimeout = setTimeout(async () => {
+    if (room.users.size === 0 && rooms.has(roomId)) {
+      await terminateHbSession(room);
+      rooms.delete(roomId);
+      console.log(`[Room] Deleted unjoined room "${room.name}" (${roomId}) after 15m.`);
+    }
+  }, 15 * 60 * 1000);
 
-  res.json({
+  rooms.set(roomId, room);
+  const link = buildRoomUrl(req, roomId);
+  console.log(`[Room] Created "${room.name}" (${roomId}) [${source}]`);
+
+  res.status(201).json({
     id: roomId,
     name: room.name,
-    creator: room.creator || null,
+    creator: room.creator,
     source: room.source,
+    url: link,
+    link,
+    roomUrl: link,
+    embedUrl: room.embedUrl,
+    createdAt: room.createdAt,
   });
 });
 
@@ -186,11 +269,14 @@ app.get('/api/rooms/:id', (req, res) => {
   if (!room) return res.status(404).json({ error: 'Room not found or has expired.' });
 
   const activeHb = getActiveHbCount();
+  const link = buildRoomUrl(req, room.id);
   res.json({
     id: room.id,
     name: room.name,
     creator: room.creator || null,
     source: room.source,
+    url: link,
+    link,
     embedUrl: room.embedUrl,
     userCount: room.users.size,
     users: [...room.users],

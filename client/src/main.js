@@ -4,6 +4,7 @@ import { RoomSocket } from './socket.js';
 import { initQueueSearch, openQueueSearch, closeQueueSearch, isQueueSearchActive } from './modules/ytSearch.js';
 import { initChatReplies, getReplyTarget, setReplyTarget, clearReplyTarget, renderQuoteHtml, wireQuoteClicks, attachMessageInteractions, initChatAutocomplete, isAutocompleteOpen } from './modules/chat.js';
 import { ANIMATED_EMOJI_WHITELIST, getCustomQuickEmojis, initEmojiDrawer, toggleEmojiDrawer, closeEmojiDrawer, isEmojiDrawerOpen } from './modules/emojiPicker.js';
+import { bindVisualViewport } from './modules/viewport.js';
 
 // ─── App state ────────────────────────────────────────────────────────────────
 let currentView = 'home'; // 'home' | 'room'
@@ -82,6 +83,13 @@ function formatSeconds(sec = 0) {
 // ─── Render ───────────────────────────────────────────────────────────────────
 function render(view, roomId = null) {
   currentView = view;
+  if (view === 'room') {
+    document.documentElement.classList.add('in-room');
+    document.body.classList.add('in-room');
+  } else {
+    document.documentElement.classList.remove('in-room');
+    document.body.classList.remove('in-room');
+  }
   document.getElementById('app').innerHTML = view === 'home' ? renderHome() : renderRoom();
 
   if (view === 'home') {
@@ -826,6 +834,7 @@ async function initRoom(roomId) {
   unreadCount = 0;
   chatOpen = true; // Chat open by default in desktop view
   activeSidebarTab = 'chat'; // Reset to chat tab by default
+  let cleanupVisualViewport = null;
 
   const sidebar = document.getElementById('chat-sidebar');
   const dimOverlay = document.getElementById('chat-dim-overlay');
@@ -1299,6 +1308,10 @@ async function initRoom(roomId) {
   document.addEventListener('webkitfullscreenchange', onFullscreenChange);
 
   function cleanupRoomListeners() {
+    cleanupVisualViewport?.();
+    cleanupVisualViewport = null;
+    document.documentElement.classList.remove('in-room');
+    document.body.classList.remove('in-room');
     document.removeEventListener('fullscreenchange', onFullscreenChange);
     document.removeEventListener('webkitfullscreenchange', onFullscreenChange);
     window.removeEventListener('resize', onWindowResize);
@@ -1554,6 +1567,15 @@ async function initRoom(roomId) {
 
   // ── Send chat ──
   const chatInput = document.getElementById('chat-input');
+  const chatMessagesEl = document.getElementById('chat-messages');
+  const viewRoomEl = document.getElementById('view-room');
+
+  cleanupVisualViewport = bindVisualViewport({
+    containerEl: viewRoomEl,
+    chatMessagesEl: chatMessagesEl,
+    inputEl: chatInput,
+  });
+
   document.getElementById('chat-send').addEventListener('click', sendChat);
   chatInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey) {
@@ -2418,7 +2440,7 @@ function parseChatMarkdown(escaped, currentUsername = '') {
   s = s.replace(/^[•\-]\s+(.*)$/gm, '<span class="chat-list-bullet">•</span> $1');
 
   // Slash commands: /play, /pause, /resume, /skip, /next, /queue, /clear, /help, etc.
-  s = s.replace(/(^|\s)(\/(?:play|pause|resume|unpause|skip|next|queue|add|clear|help)\b[^\s<]*)/gi, (m, prefix, cmd) => {
+  s = s.replace(/(^|\s)(\/[a-zA-Z0-9_-]+\b[^\s<]*)/gi, (m, prefix, cmd) => {
     return `${prefix}<span class="chat-cmd-pill">${cmd}</span>`;
   });
 

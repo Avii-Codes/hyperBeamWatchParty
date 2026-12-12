@@ -40,7 +40,7 @@ export function setReplyTarget(msg) {
 
   if (bar && userEl && textEl) {
     userEl.textContent = activeReplyTarget.username;
-    textEl.textContent = activeReplyTarget.text || 'Message';
+    textEl.innerHTML = formatQuoteSnippet(activeReplyTarget.text || 'Message');
     bar.classList.remove('hidden');
   }
 
@@ -66,7 +66,7 @@ export function clearReplyTarget() {
  */
 function formatQuoteSnippet(text) {
   let s = escHtml(text || 'Message');
-  s = s.replace(/(^|\s)(\/(?:play|pause|resume|unpause|skip|next|queue|add|clear|help)\b[^\s<]*)/gi, '$1<span class="chat-cmd-pill">$2</span>');
+  s = s.replace(/(^|\s)(\/[a-zA-Z0-9_-]+\b[^\s<]*)/gi, '$1<span class="chat-cmd-pill">$2</span>');
   s = s.replace(/(^|\s)@([a-zA-Z0-9_-]+)/g, '$1<span class="chat-mention-pill chat-mention-user">@$2</span>');
   return s;
 }
