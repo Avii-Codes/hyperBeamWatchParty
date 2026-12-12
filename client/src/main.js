@@ -743,8 +743,8 @@ function renderRoom() {
                 </div>
               </div>
             </div>
-            <audio id="wb-audio-player" preload="auto" style="display:none"></audio>
           </div>
+          <audio id="wb-audio-player" preload="auto" playsinline webkit-playsinline class="wb-bg-audio"></audio>
 
           <!-- Floating Chat Toggle Button (Fixed / Draggable in Fullscreen) -->
           <button class="player-floating-chat-btn" id="player-floating-chat" title="Open chat" aria-label="Toggle chat">
@@ -1001,23 +1001,52 @@ async function initRoom(roomId) {
     if (!('mediaSession' in navigator)) return;
     try {
       const yt = currentRoom?.ytState || {};
+      const audioEl = getNativeAudioEl();
       const videoData = ytPlayer?.getVideoData ? ytPlayer.getVideoData() : null;
       const title = yt.title || videoData?.title || 'WatchBeam';
       const artworkUrl = yt.coverUrl || (yt.videoId ? `https://img.youtube.com/vi/${yt.videoId}/hqdefault.jpg` : '');
+      const isPlaying = isUsingNativeAudio()
+        ? Boolean(audioEl && !audioEl.paused)
+        : Boolean((ytPlayer?.getPlayerState && ytPlayer.getPlayerState() === 1) || yt.isPlaying);
+
       navigator.mediaSession.metadata = new MediaMetadata({
         title,
         artist: yt.sourceType === 'spotify' ? 'Spotify → WatchBeam' : (currentRoom?.name || 'WatchBeam'),
         artwork: artworkUrl ? [{ src: artworkUrl, sizes: '480x360', type: 'image/jpeg' }] : [],
       });
+      navigator.mediaSession.playbackState = isPlaying ? 'playing' : 'paused';
+
+      if (navigator.mediaSession.setPositionState) {
+        const dur = isUsingNativeAudio()
+          ? (isFinite(audioEl?.duration) ? audioEl.duration : 0)
+          : (ytPlayer?.getDuration ? ytPlayer.getDuration() : 0);
+        const pos = isUsingNativeAudio()
+          ? (audioEl?.currentTime || 0)
+          : (ytPlayer?.getCurrentTime ? ytPlayer.getCurrentTime() : 0);
+        if (dur > 0 && isFinite(dur) && pos >= 0 && pos <= dur) {
+          navigator.mediaSession.setPositionState({ duration: dur, playbackRate: 1, position: pos });
+        }
+      }
+
       navigator.mediaSession.setActionHandler('play', () => {
-        const t = ytPlayer?.getCurrentTime ? ytPlayer.getCurrentTime() : 0;
-        ytPlayer?.playVideo?.();
-        roomSocket?.ytAction('play', { time: t });
+        if (isUsingNativeAudio()) {
+          audioEl?.play().catch(() => {});
+          roomSocket?.ytAction('play', { time: audioEl?.currentTime || 0 });
+        } else {
+          const t = ytPlayer?.getCurrentTime ? ytPlayer.getCurrentTime() : 0;
+          ytPlayer?.playVideo?.();
+          roomSocket?.ytAction('play', { time: t });
+        }
       });
       navigator.mediaSession.setActionHandler('pause', () => {
-        const t = ytPlayer?.getCurrentTime ? ytPlayer.getCurrentTime() : 0;
-        ytPlayer?.pauseVideo?.();
-        roomSocket?.ytAction('pause', { time: t });
+        if (isUsingNativeAudio()) {
+          audioEl?.pause();
+          roomSocket?.ytAction('pause', { time: audioEl?.currentTime || 0 });
+        } else {
+          const t = ytPlayer?.getCurrentTime ? ytPlayer.getCurrentTime() : 0;
+          ytPlayer?.pauseVideo?.();
+          roomSocket?.ytAction('pause', { time: t });
+        }
       });
       navigator.mediaSession.setActionHandler('nexttrack', () => {
         if (currentRoom?.queue?.length > 0) roomSocket?.ytAction('queue_play_next');
@@ -1469,13 +1498,36 @@ async function initRoom(roomId) {
   }
 
   let lastHiddenAt = 0;
+  let wasTempBgAudio = false;
 
   function onRoomVisibilityChange() {
     if (document.hidden) {
       lastHiddenAt = Date.now();
+      if (currentRoom?.source === 'youtube') {
+        const yt = currentRoom?.ytState || {};
+        // If in Video mode and playing, hand off to native <audio> so mobile keeps playing in background
+        if (currentRoom.playbackMode !== 'audio' && ytPlayer && ytPlayerReady && ytPlayer.getPlayerState?.() === 1) {
+          const curT = ytPlayer.getCurrentTime ? ytPlayer.getCurrentTime() : (yt.time || 0);
+          wasTempBgAudio = true;
+          isApplyingRemoteSync = true;
+          try { ytPlayer.pauseVideo(); } catch {}
+          initNativeAudioListeners();
+          loadNativeAudio(yt.videoId, curT, true, yt.audioUrl);
+          setTimeout(() => { isApplyingRemoteSync = false; }, 1200);
+        } else if (isUsingNativeAudio() && yt.isPlaying) {
+          const audioEl = getNativeAudioEl();
+          if (audioEl && audioEl.paused) {
+            audioEl.play().catch(() => {});
+          }
+        }
+      }
     } else if (currentRoom?.source === 'youtube') {
-      // Returned from another app (e.g. Discord -> Chrome): re-sync without pausing the room
+      // Returned from another app (e.g. Home / Discord -> Chrome): hand back if temp bg audio, and re-sync
       isApplyingRemoteSync = true;
+      if (wasTempBgAudio) {
+        wasTempBgAudio = false;
+        stopNativeAudio();
+      }
       roomSocket?.send({ type: 'sync_request' });
       setTimeout(() => { isApplyingRemoteSync = false; }, 1600);
     }
@@ -2113,7 +2165,7 @@ async function initRoom(roomId) {
   }
 
   function isUsingNativeAudio() {
-    return currentRoom?.source === 'youtube' && currentRoom?.playbackMode === 'audio' && !audioFallbackToYt;
+    return currentRoom?.source === 'youtube' && ((currentRoom?.playbackMode === 'audio' && !audioFallbackToYt) || wasTempBgAudio);
   }
 
   function loadNativeAudio(videoId, startSeconds = 0, play = false, directAudioUrl = null) {
@@ -2187,7 +2239,17 @@ async function initRoom(roomId) {
 
     audioEl.addEventListener('pause', () => {
       if (!isUsingNativeAudio() || audioEl.ended) return;
-      if (document.hidden || (Date.now() - lastHiddenAt < 2500)) return;
+      if (document.hidden || (Date.now() - lastHiddenAt < 2500)) {
+        // Keep playing in background like a music player if browser tried to pause on app-switch
+        if (currentRoom?.ytState?.isPlaying) {
+          setTimeout(() => {
+            if (isUsingNativeAudio() && currentRoom?.ytState?.isPlaying && audioEl.paused) {
+              audioEl.play().catch(() => {});
+            }
+          }, 150);
+        }
+        return;
+      }
       updatePlayPauseIcon(false);
       if (!isApplyingRemoteSync) roomSocket?.ytAction('pause', { time: audioEl.currentTime || 0 });
     });
@@ -2568,23 +2630,52 @@ async function initRoom(roomId) {
     if (!('mediaSession' in navigator)) return;
     try {
       const yt = currentRoom?.ytState || {};
+      const audioEl = getNativeAudioEl();
       const videoData = ytPlayer?.getVideoData ? ytPlayer.getVideoData() : null;
       const title = yt.title || videoData?.title || 'WatchBeam';
       const artworkUrl = yt.coverUrl || (yt.videoId ? `https://img.youtube.com/vi/${yt.videoId}/hqdefault.jpg` : '');
+      const isPlaying = isUsingNativeAudio()
+        ? Boolean(audioEl && !audioEl.paused)
+        : Boolean((ytPlayer?.getPlayerState && ytPlayer.getPlayerState() === 1) || yt.isPlaying);
+
       navigator.mediaSession.metadata = new MediaMetadata({
         title,
         artist: yt.sourceType === 'spotify' ? 'Spotify → WatchBeam' : (currentRoom?.name || 'WatchBeam'),
         artwork: artworkUrl ? [{ src: artworkUrl, sizes: '480x360', type: 'image/jpeg' }] : [],
       });
+      navigator.mediaSession.playbackState = isPlaying ? 'playing' : 'paused';
+
+      if (navigator.mediaSession.setPositionState) {
+        const dur = isUsingNativeAudio()
+          ? (isFinite(audioEl?.duration) ? audioEl.duration : 0)
+          : (ytPlayer?.getDuration ? ytPlayer.getDuration() : 0);
+        const pos = isUsingNativeAudio()
+          ? (audioEl?.currentTime || 0)
+          : (ytPlayer?.getCurrentTime ? ytPlayer.getCurrentTime() : 0);
+        if (dur > 0 && isFinite(dur) && pos >= 0 && pos <= dur) {
+          navigator.mediaSession.setPositionState({ duration: dur, playbackRate: 1, position: pos });
+        }
+      }
+
       navigator.mediaSession.setActionHandler('play', () => {
-        const t = ytPlayer?.getCurrentTime ? ytPlayer.getCurrentTime() : 0;
-        ytPlayer?.playVideo?.();
-        roomSocket?.ytAction('play', { time: t });
+        if (isUsingNativeAudio()) {
+          audioEl?.play().catch(() => {});
+          roomSocket?.ytAction('play', { time: audioEl?.currentTime || 0 });
+        } else {
+          const t = ytPlayer?.getCurrentTime ? ytPlayer.getCurrentTime() : 0;
+          ytPlayer?.playVideo?.();
+          roomSocket?.ytAction('play', { time: t });
+        }
       });
       navigator.mediaSession.setActionHandler('pause', () => {
-        const t = ytPlayer?.getCurrentTime ? ytPlayer.getCurrentTime() : 0;
-        ytPlayer?.pauseVideo?.();
-        roomSocket?.ytAction('pause', { time: t });
+        if (isUsingNativeAudio()) {
+          audioEl?.pause();
+          roomSocket?.ytAction('pause', { time: audioEl?.currentTime || 0 });
+        } else {
+          const t = ytPlayer?.getCurrentTime ? ytPlayer.getCurrentTime() : 0;
+          ytPlayer?.pauseVideo?.();
+          roomSocket?.ytAction('pause', { time: t });
+        }
       });
       navigator.mediaSession.setActionHandler('nexttrack', () => {
         if (currentRoom?.queue?.length > 0) roomSocket?.ytAction('queue_play_next');

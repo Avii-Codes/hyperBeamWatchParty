@@ -4471,6 +4471,16 @@ h1, h2, h3 { font-weight: 700; line-height: 1.2; }
 }
 
 /* ─── Audio-Only Mode & Spotify Stage ─── */
+.wb-bg-audio {
+  position: fixed;
+  bottom: 0;
+  left: 0;
+  width: 1px;
+  height: 1px;
+  opacity: 0.001;
+  pointer-events: none;
+}
+
 .yt-player-container.yt-audio-hidden {
   position: absolute !important;
   width: 2px !important;

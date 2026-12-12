@@ -339,32 +339,64 @@ export async function getAudioStreamInfo(videoId) {
     });
     clearTimeout(timeout);
 
-    if (!res.ok) return null;
-    const data = await res.json();
-    const formats = data?.streamingData?.adaptiveFormats || [];
-    const audioFormats = formats.filter(f => f.mimeType?.startsWith('audio/') && f.url);
-    if (!audioFormats.length) return null;
+    if (res.ok) {
+      const data = await res.json();
+      const formats = data?.streamingData?.adaptiveFormats || [];
+      const audioFormats = formats.filter(f => f.mimeType?.startsWith('audio/') && f.url);
+      if (audioFormats.length) {
+        const mp4Formats = audioFormats.filter(f => f.mimeType.includes('audio/mp4'));
+        const chosen =
+          mp4Formats.find(f => f.itag === 140) ||
+          mp4Formats[0] ||
+          audioFormats[0];
 
-    // Prefer audio/mp4 (itag 140 ~128kbps, or itag 139 ~48kbps) for universal Safari/Chrome <audio> playback
-    const mp4Formats = audioFormats.filter(f => f.mimeType.includes('audio/mp4'));
-    const chosen =
-      mp4Formats.find(f => f.itag === 140) ||
-      mp4Formats[0] ||
-      audioFormats[0];
+        const info = {
+          url: chosen.url,
+          mimeType: (chosen.mimeType || 'audio/mp4').split(';')[0].trim(),
+          contentLength: chosen.contentLength ? Number(chosen.contentLength) : null,
+          bitrate: chosen.bitrate || null,
+        };
 
-    const info = {
-      url: chosen.url,
-      mimeType: (chosen.mimeType || 'audio/mp4').split(';')[0].trim(),
-      contentLength: chosen.contentLength ? Number(chosen.contentLength) : null,
-      bitrate: chosen.bitrate || null,
-    };
-
-    setCache(cacheKey, info);
-    return info;
+        setCache(cacheKey, info);
+        return info;
+      }
+    }
   } catch (err) {
     clearTimeout(timeout);
-    console.warn('[YTAudio] Stream extraction failed:', err.message);
-    return null;
+    console.warn('[YTAudio] InnerTube extraction failed:', err.message);
   }
+
+  // Fallback: public Piped API instances (useful if Render datacenter IP is throttled by InnerTube)
+  const pipedHosts = [
+    'https://pipedapi.kavin.rocks',
+    'https://pipedapi.adminforge.de',
+    'https://api.piped.private.coffee',
+  ];
+  for (const host of pipedHosts) {
+    const c2 = new AbortController();
+    const t2 = setTimeout(() => c2.abort(), 5000);
+    try {
+      const pRes = await fetch(`${host}/streams/${encodeURIComponent(cleanId)}`, { signal: c2.signal });
+      clearTimeout(t2);
+      if (!pRes.ok) continue;
+      const pData = await pRes.json();
+      const streams = Array.isArray(pData?.audioStreams) ? pData.audioStreams : [];
+      const m4a = streams.find(s => (s.mimeType || '').includes('audio/mp4') && s.url) || streams.find(s => s.url);
+      if (m4a) {
+        const info = {
+          url: m4a.url,
+          mimeType: (m4a.mimeType || 'audio/mp4').split(';')[0].trim(),
+          contentLength: m4a.contentLength ? Number(m4a.contentLength) : null,
+          bitrate: m4a.bitrate || null,
+        };
+        setCache(cacheKey, info);
+        return info;
+      }
+    } catch {
+      clearTimeout(t2);
+    }
+  }
+
+  return null;
 }
 
