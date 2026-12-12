@@ -168,3 +168,112 @@ export async function fetchVideoTitle(videoId) {
   return null;
 }
 
+/**
+ * Extracts a YouTube playlist ID from a URL or bare playlist ID.
+ * Supports youtube.com/playlist?list=..., watch?v=...&list=..., youtu.be/...?list=..., music.youtube.com/...
+ */
+export function extractPlaylistId(input = '') {
+  if (!input || typeof input !== 'string') return null;
+  const trimmed = input.trim();
+  if (/^(PL|OLAK5uy_|UU|LL|FL|RD)[a-zA-Z0-9_-]{10,}$/.test(trimmed)) {
+    return trimmed;
+  }
+  const match = trimmed.match(/[?&]list=([a-zA-Z0-9_-]+)/i);
+  if (!match) return null;
+  const listId = match[1];
+  if (listId.toUpperCase() === 'WL') return null; // Watch Later is private
+  return listId;
+}
+
+/**
+ * Fetches videos from a public YouTube playlist without API keys.
+ * Returns { playlistId, title, videos: [{ id, title }] }
+ */
+export async function fetchYouTubePlaylist(playlistId, limit = 100) {
+  const cleanListId = (playlistId || '').trim();
+  if (!cleanListId) return { playlistId: null, title: null, videos: [] };
+
+  const cacheKey = `playlist:${cleanListId}:${limit}`;
+  const cached = getCached(cacheKey);
+  if (cached) return cached;
+
+  const url = `https://www.youtube.com/playlist?list=${encodeURIComponent(cleanListId)}`;
+  const res = await fetch(url, {
+    headers: {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+      'Accept-Language': 'en-US,en;q=0.9',
+    },
+  });
+
+  if (!res.ok) {
+    throw new Error(`YouTube playlist fetch failed with status ${res.status}`);
+  }
+
+  const html = await res.text();
+  const match = html.match(/ytInitialData\s*=\s*({.+?});<\/script>/);
+  if (!match) return { playlistId: cleanListId, title: 'YouTube Playlist', videos: [] };
+
+  let parsed;
+  try {
+    parsed = JSON.parse(match[1]);
+  } catch (err) {
+    console.warn('[YTPlaylist] Failed to parse ytInitialData JSON:', err.message);
+    return { playlistId: cleanListId, title: 'YouTube Playlist', videos: [] };
+  }
+
+  const playlistTitle =
+    parsed?.metadata?.playlistMetadataRenderer?.title ||
+    parsed?.header?.playlistHeaderRenderer?.title?.simpleText ||
+    parsed?.header?.pageHeaderRenderer?.pageTitle ||
+    'YouTube Playlist';
+
+  const videos = [];
+  const seenIds = new Set();
+
+  function addVideo(id, title) {
+    if (!id || seenIds.has(id) || videos.length >= limit) return;
+    seenIds.add(id);
+    videos.push({
+      id,
+      title: (title || '').trim() || `YouTube (${id})`,
+    });
+  }
+
+  function walk(node) {
+    if (!node || typeof node !== 'object' || videos.length >= limit) return;
+
+    if (node.lockupViewModel?.contentId) {
+      const l = node.lockupViewModel;
+      const t = l.metadata?.lockupMetadataViewModel?.title?.content;
+      addVideo(l.contentId, t);
+      return;
+    }
+
+    if (node.playlistVideoRenderer?.videoId) {
+      const v = node.playlistVideoRenderer;
+      const t = v.title?.runs?.[0]?.text || v.title?.simpleText;
+      addVideo(v.videoId, t);
+      return;
+    }
+
+    if (node.playlistPanelVideoRenderer?.videoId) {
+      const v = node.playlistPanelVideoRenderer;
+      const t = v.title?.runs?.[0]?.text || v.title?.simpleText;
+      addVideo(v.videoId, t);
+      return;
+    }
+
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item);
+    } else {
+      for (const key of Object.keys(node)) walk(node[key]);
+    }
+  }
+
+  walk(parsed.contents);
+
+  const result = { playlistId: cleanListId, title: playlistTitle, videos };
+  if (videos.length > 0) setCache(cacheKey, result);
+  return result;
+}
+

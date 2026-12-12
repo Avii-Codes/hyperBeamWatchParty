@@ -1,7 +1,7 @@
 // ─── Discord-Style Slash Commands & Free AI Room Assistant ───────────────────
 // Zero-cost, runs on Node server with YouTube search, playback controls & conversational AI.
 
-import { searchYouTube, fetchVideoTitle } from './ytSearch.js';
+import { searchYouTube, fetchVideoTitle, extractPlaylistId, fetchYouTubePlaylist } from './ytSearch.js';
 
 export function extractYouTubeId(urlOrId = '') {
   if (!urlOrId) return null;
@@ -84,6 +84,49 @@ export async function handleAiCommand({ room, client, rawText, userMsgId, broadc
         } else {
           sendBotReply('What should I play? Try `/play <song or link>` (e.g. `/play lofi girl` or `/play sunflower`) 🎶');
           return;
+        }
+      }
+
+      // Check if playlist link
+      const playlistId = extractPlaylistId(args);
+      if (playlistId) {
+        try {
+          const pl = await fetchYouTubePlaylist(playlistId, 100);
+          if (pl.videos.length > 0) {
+            const first = pl.videos[0];
+            const stageChanged = room.source !== 'youtube';
+            room.source = 'youtube';
+            if (!room.ytState) {
+              room.ytState = { videoId: first.id, title: first.title, time: 0, isPlaying: true, lastUpdate: Date.now() };
+            } else {
+              room.ytState.videoId = first.id;
+              room.ytState.title = first.title;
+              room.ytState.time = 0;
+              room.ytState.isPlaying = true;
+              room.ytState.lastUpdate = Date.now();
+            }
+
+            if (!room.queue) room.queue = [];
+            const queuedRest = pl.videos.slice(1).map(v => ({
+              id: Math.random().toString(36).slice(2, 10),
+              videoId: v.id,
+              title: v.title,
+              addedBy: client.username,
+              addedAt: Date.now(),
+            }));
+            room.queue.push(...queuedRest);
+
+            if (stageChanged) {
+              broadcastToRoom(room.id, { type: 'mode_changed', source: 'youtube', username: 'WatchBot' });
+            }
+            broadcastToRoom(room.id, { type: 'yt_sync', action: 'change_video', videoId: first.id, username: 'WatchBot' });
+            broadcastToRoom(room.id, { type: 'yt_queue_update', queue: room.queue, username: 'WatchBot' });
+
+            sendBotReply(`Now playing playlist **${pl.title}** (${pl.videos.length} videos) for @${client.username}! Starting with **${first.title}** 🎬`);
+            return;
+          }
+        } catch (err) {
+          console.error('[AI] Playlist fetch failed in /play:', err.message);
         }
       }
 
@@ -220,6 +263,35 @@ export async function handleAiCommand({ room, client, rawText, userMsgId, broadc
       if (!args) {
         sendBotReply('Please specify a video or song to add: `/queue <title or link>` 📋');
         return;
+      }
+
+      const playlistId = extractPlaylistId(args);
+      if (playlistId) {
+        try {
+          const pl = await fetchYouTubePlaylist(playlistId, 100);
+          if (pl.videos.length > 0) {
+            if (!room.queue) room.queue = [];
+            const added = pl.videos.map(v => ({
+              id: Math.random().toString(36).slice(2, 10),
+              videoId: v.id,
+              title: v.title,
+              addedBy: client.username,
+              addedAt: Date.now(),
+            }));
+            room.queue.push(...added);
+
+            broadcastToRoom(room.id, {
+              type: 'yt_queue_update',
+              queue: room.queue,
+              username: 'WatchBot',
+            });
+
+            sendBotReply(`Added playlist **${pl.title}** (${added.length} videos) to the queue! 📋`);
+            return;
+          }
+        } catch (err) {
+          console.error('[AI] Playlist fetch failed in /queue:', err.message);
+        }
       }
 
       const directId = extractYouTubeId(args);

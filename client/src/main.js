@@ -1,5 +1,5 @@
 import './style.css';
-import { getUsername, setUsername, formatTime, getRoomUrl, escHtml, copyToClipboard, toast, extractYouTubeId } from './utils.js';
+import { getUsername, setUsername, formatTime, getRoomUrl, escHtml, copyToClipboard, toast, extractYouTubeId, extractPlaylistId } from './utils.js';
 import { RoomSocket } from './socket.js';
 import { initQueueSearch, openQueueSearch, closeQueueSearch, isQueueSearchActive } from './modules/ytSearch.js';
 import { initChatReplies, getReplyTarget, setReplyTarget, clearReplyTarget, renderQuoteHtml, wireQuoteClicks, attachMessageInteractions, initChatAutocomplete, isAutocompleteOpen } from './modules/chat.js';
@@ -1970,6 +1970,17 @@ async function initRoom(roomId) {
         toast(`Added "${title || 'video'}" to queue 📋`, 'success');
       }
     },
+    onPlaylist: (playlistId) => {
+      const isPlaying = Boolean((ytPlayer?.getPlayerState && ytPlayer.getPlayerState() === 1) || currentRoom?.ytState?.isPlaying);
+      const hasQueue = (currentRoom?.queue?.length || 0) > 0;
+      if (!isPlaying && !hasQueue) {
+        roomSocket?.ytAction('change_video', { playlistId });
+        toast('Loading playlist into player & queue… 🎶', 'success');
+      } else {
+        roomSocket?.ytAction('queue_add', { playlistId });
+        toast('Adding playlist to queue… 📋', 'success');
+      }
+    },
   });
 
   // ── Unified Control Bar YouTube Search / URL Input ──
@@ -1981,6 +1992,21 @@ async function initRoom(roomId) {
     if (!rawVal) {
       switchSidebarTab('queue');
       openQueueSearch();
+      return;
+    }
+
+    const playlistId = extractPlaylistId(rawVal);
+    if (playlistId) {
+      const isPlaying = Boolean((ytPlayer?.getPlayerState && ytPlayer.getPlayerState() === 1) || currentRoom?.ytState?.isPlaying);
+      const hasQueue = (currentRoom?.queue?.length || 0) > 0;
+      if (isPlaying || hasQueue) {
+        roomSocket?.ytAction('queue_add', { playlistId });
+        toast('Adding playlist to queue… 📋', 'success');
+      } else {
+        roomSocket?.ytAction('change_video', { playlistId });
+        toast('Loading playlist into player & queue… 🎶', 'success');
+      }
+      if (ytUrlInput) ytUrlInput.value = '';
       return;
     }
 

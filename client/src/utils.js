@@ -43,6 +43,18 @@ export function extractYouTubeId(urlOrId) {
   return match ? match[1] : null;
 }
 
+// Extract YouTube playlist ID from a URL or bare playlist ID
+export function extractPlaylistId(urlOrId) {
+  if (!urlOrId) return null;
+  const str = urlOrId.trim();
+  if (/^(PL|OLAK5uy_|UU|LL|FL|RD)[a-zA-Z0-9_-]{10,}$/.test(str)) return str;
+  const match = str.match(/[?&]list=([a-zA-Z0-9_-]+)/i);
+  if (!match) return null;
+  const listId = match[1];
+  if (listId.toUpperCase() === 'WL') return null;
+  return listId;
+}
+
 // Copy text to clipboard
 export async function copyToClipboard(text) {
   try {

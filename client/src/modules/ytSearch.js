@@ -1,7 +1,7 @@
 // ─── Inline YouTube Search & Discovery Engine (Queue Area) ───────────────────
 // Zero-API-key scraper and public suggestions client embedded directly inside the Queue panel.
 
-import { escHtml, toast } from '../utils.js';
+import { escHtml, toast, extractPlaylistId } from '../utils.js';
 
 let searchInputEl = null;
 let searchBtnEl = null;
@@ -13,6 +13,7 @@ let closeSearchBtnEl = null;
 
 let currentOnPlay = null;
 let currentOnQueue = null;
+let currentOnPlaylist = null;
 let debounceTimer = null;
 let activeSearchQuery = '';
 
@@ -26,6 +27,7 @@ export function initQueueSearch({
   closeSearchBtn,
   onPlay,
   onQueue,
+  onPlaylist,
 }) {
   searchInputEl = searchInput;
   searchBtnEl = searchBtn;
@@ -36,6 +38,7 @@ export function initQueueSearch({
   closeSearchBtnEl = closeSearchBtn;
   currentOnPlay = onPlay;
   currentOnQueue = onQueue;
+  currentOnPlaylist = onPlaylist;
 
   // Prevent native spellcheck interference
   searchInputEl?.setAttribute('spellcheck', 'false');
@@ -109,6 +112,14 @@ export function closeQueueSearch() {
 function handleSearchSubmit() {
   const val = (searchInputEl?.value || '').trim();
   if (!val) return;
+
+  const playlistId = extractPlaylistId(val);
+  if (playlistId && currentOnPlaylist) {
+    currentOnPlaylist(playlistId);
+    if (searchInputEl) searchInputEl.value = '';
+    closeQueueSearch();
+    return;
+  }
 
   // If YouTube link or video ID, let caller handle direct add/play if desired
   const directId = extractYouTubeId(val);

@@ -7,7 +7,7 @@ import { dirname, join } from 'path';
 import { existsSync } from 'fs';
 import { createHash, randomBytes } from 'crypto';
 import 'dotenv/config';
-import { searchYouTube, getSuggestions, fetchVideoTitle } from './ytSearch.js';
+import { searchYouTube, getSuggestions, fetchVideoTitle, extractPlaylistId, fetchYouTubePlaylist } from './ytSearch.js';
 import { isCommandOrAiTrigger, handleAiCommand } from './aiAgent.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -273,6 +273,47 @@ async function resolveVideoInput({ videoId, youtubeUrl, url, query, title }) {
   };
 }
 
+async function resolveMediaInput({ playlistId, playlistUrl, videoId, youtubeUrl, url, query, title }) {
+  const plId = extractPlaylistId(playlistId || playlistUrl || youtubeUrl || url || query || videoId || '');
+  if (plId) {
+    try {
+      const pl = await fetchYouTubePlaylist(plId, 100);
+      if (pl.videos && pl.videos.length > 0) {
+        return {
+          isPlaylist: true,
+          playlistId: pl.playlistId,
+          playlistTitle: pl.title,
+          videos: pl.videos.map(v => ({
+            videoId: v.id,
+            title: sanitize(v.title, 100) || `YouTube (${v.id})`,
+          })),
+        };
+      }
+    } catch (err) {
+      console.warn('[API] resolveMediaInput playlist fetch failed:', err.message);
+    }
+  }
+
+  const single = await resolveVideoInput({ videoId, youtubeUrl, url, query, title });
+  if (!single.videoId) return { isPlaylist: false, videos: [] };
+  return {
+    isPlaylist: false,
+    videos: [single],
+  };
+}
+
+function enqueuePlaylistVideos(room, videos, addedBy) {
+  if (!room.queue) room.queue = [];
+  const addedItems = videos.map(v => ({
+    id: generateId(),
+    videoId: v.videoId,
+    title: v.title || `YouTube (${v.videoId})`,
+    addedBy,
+  }));
+  room.queue.push(...addedItems);
+  return addedItems;
+}
+
 // ─── REST API ─────────────────────────────────────────────────────────────────
 
 // GET /api/health — health check for Render & external API consumers
@@ -338,7 +379,9 @@ app.post('/api/rooms', async (req, res) => {
   const passwordHash = isPrivate && rawPassword ? hashPassword(rawPassword) : null;
   const inviteToken = isPrivate ? generateInviteToken() : null;
 
-  const resolvedMedia = await resolveVideoInput({
+  const resolvedMedia = await resolveMediaInput({
+    playlistId: body.playlistId,
+    playlistUrl: body.playlistUrl,
     videoId: body.videoId,
     youtubeUrl: body.youtubeUrl,
     url: body.url,
@@ -346,7 +389,8 @@ app.post('/api/rooms', async (req, res) => {
     title: body.title,
   });
 
-  const hasInitialVideo = Boolean(resolvedMedia.videoId);
+  const firstVideo = resolvedMedia.videos[0] || null;
+  const hasInitialVideo = Boolean(firstVideo?.videoId);
   const source = ['drawer', 'youtube', 'hyperbeam'].includes(body.source)
     ? body.source
     : (hasInitialVideo ? 'youtube' : 'drawer');
@@ -377,13 +421,22 @@ app.post('/api/rooms', async (req, res) => {
     }
   }
 
-  const initialVideoId = resolvedMedia.videoId || '4xDzrJKXOOY';
-  let initialTitle = resolvedMedia.title;
+  const initialVideoId = firstVideo?.videoId || '4xDzrJKXOOY';
+  let initialTitle = firstVideo?.title;
   if (!initialTitle) {
     initialTitle = initialVideoId === '4xDzrJKXOOY'
       ? 'Synthwave Radio — Lofi Girl'
       : ((await fetchVideoTitle(initialVideoId)) || `YouTube (${initialVideoId})`);
   }
+
+  const initialQueue = resolvedMedia.isPlaylist && resolvedMedia.videos.length > 1
+    ? resolvedMedia.videos.slice(1).map(v => ({
+      id: generateId(),
+      videoId: v.videoId,
+      title: v.title,
+      addedBy: creator || 'API',
+    }))
+    : [];
 
   const room = {
     id: roomId,
@@ -407,7 +460,7 @@ app.post('/api/rooms', async (req, res) => {
     createdAt: new Date().toISOString(),
     users: new Set(),
     messages: [],
-    queue: [],
+    queue: initialQueue,
     emptyTimeout: null,
   };
 
@@ -560,7 +613,9 @@ app.post('/api/rooms/:id/queue', async (req, res) => {
   }
 
   const body = req.body && typeof req.body === 'object' ? req.body : {};
-  const resolved = await resolveVideoInput({
+  const resolved = await resolveMediaInput({
+    playlistId: body.playlistId,
+    playlistUrl: body.playlistUrl,
     videoId: body.videoId,
     youtubeUrl: body.youtubeUrl,
     url: body.url,
@@ -568,34 +623,35 @@ app.post('/api/rooms/:id/queue', async (req, res) => {
     title: body.title,
   });
 
-  if (!resolved.videoId) {
+  if (!resolved.videos.length) {
     return res.status(400).json({
-      error: 'Provide a valid youtubeUrl, videoId, or search query.',
+      error: 'Provide a valid youtubeUrl, playlistUrl, videoId, or search query.',
     });
   }
 
   const addedBy = sanitize(body.username || body.addedBy || 'API', 30) || 'API';
-  if (!room.queue) room.queue = [];
-
-  const item = {
-    id: generateId(),
-    videoId: resolved.videoId,
-    title: resolved.title,
-    addedBy,
-  };
-  room.queue.push(item);
+  const addedItems = enqueuePlaylistVideos(room, resolved.videos, addedBy);
 
   broadcastToRoom(room.id, {
     type: 'yt_queue_update',
     queue: room.queue,
-    addedItem: item,
+    addedItem: addedItems[0],
     username: addedBy,
   });
-  addSystemMessage(room, `${addedBy} added "${item.title}" to queue 📋`);
+
+  if (resolved.isPlaylist) {
+    addSystemMessage(room, `${addedBy} added playlist "${resolved.playlistTitle}" (${addedItems.length} videos) to queue 📋`);
+  } else {
+    addSystemMessage(room, `${addedBy} added "${addedItems[0].title}" to queue 📋`);
+  }
 
   res.status(201).json({
     success: true,
-    addedItem: formatQueueItem(item),
+    isPlaylist: resolved.isPlaylist,
+    playlistTitle: resolved.playlistTitle || null,
+    addedCount: addedItems.length,
+    addedItem: formatQueueItem(addedItems[0]),
+    addedItems: addedItems.map(formatQueueItem),
     count: room.queue.length,
     queue: room.queue.map(formatQueueItem),
     nowPlaying: buildNowPlaying(room),
@@ -738,18 +794,21 @@ app.post('/api/rooms/:id/playback', async (req, res) => {
     });
     addSystemMessage(room, `${actor} skipped to "${nextItem.title}" ⏭️`);
   } else if (action === 'change_video' || action === 'load') {
-    const resolved = await resolveVideoInput({
+    const resolved = await resolveMediaInput({
+      playlistId: body.playlistId,
+      playlistUrl: body.playlistUrl,
       videoId: body.videoId,
       youtubeUrl: body.youtubeUrl,
       url: body.url,
       query: body.query,
       title: body.title,
     });
-    if (!resolved.videoId) {
-      return res.status(400).json({ error: 'Provide a valid youtubeUrl, videoId, or query.' });
+    if (!resolved.videos.length) {
+      return res.status(400).json({ error: 'Provide a valid youtubeUrl, playlistUrl, videoId, or query.' });
     }
-    room.ytState.videoId = resolved.videoId;
-    room.ytState.title = resolved.title;
+    const first = resolved.videos[0];
+    room.ytState.videoId = first.videoId;
+    room.ytState.title = first.title;
     room.ytState.time = 0;
     room.ytState.isPlaying = true;
     room.ytState.lastUpdate = Date.now();
@@ -757,10 +816,21 @@ app.post('/api/rooms/:id/playback', async (req, res) => {
     broadcastToRoom(room.id, {
       type: 'yt_sync',
       action: 'change_video',
-      videoId: resolved.videoId,
+      videoId: first.videoId,
       username: actor,
     });
-    addSystemMessage(room, `${actor} loaded "${resolved.title}" 🎬`);
+
+    if (resolved.isPlaylist && resolved.videos.length > 1) {
+      enqueuePlaylistVideos(room, resolved.videos.slice(1), actor);
+      broadcastToRoom(room.id, {
+        type: 'yt_queue_update',
+        queue: room.queue,
+        username: actor,
+      });
+      addSystemMessage(room, `${actor} loaded playlist "${resolved.playlistTitle}" (${resolved.videos.length} videos) 🎬`);
+    } else {
+      addSystemMessage(room, `${actor} loaded "${first.title}" 🎬`);
+    }
   } else {
     return res.status(400).json({
       error: 'Invalid action. Supported actions: play, pause, resume, toggle, seek, skip, next, change_video, load.',
@@ -1052,6 +1122,44 @@ wss.on('connection', (ws, req) => {
         const { action, time, videoId, wasPlaying } = msg;
 
         if (action === 'change_video') {
+          const plId = msg.playlistId ? sanitize(msg.playlistId, 128) : extractPlaylistId(msg.url || videoId || '');
+          if (plId) {
+            try {
+              const pl = await fetchYouTubePlaylist(plId, 100);
+              if (pl.videos.length > 0) {
+                const first = pl.videos[0];
+                room.ytState.videoId = first.id;
+                room.ytState.title = sanitize(first.title, 100) || `YouTube (${first.id})`;
+                room.ytState.time = 0;
+                room.ytState.isPlaying = true;
+                room.ytState.lastUpdate = Date.now();
+
+                broadcastToRoom(room.id, {
+                  type: 'yt_sync',
+                  action: 'change_video',
+                  videoId: first.id,
+                  username: client.username,
+                });
+
+                if (pl.videos.length > 1) {
+                  enqueuePlaylistVideos(room, pl.videos.slice(1).map(v => ({
+                    videoId: v.id,
+                    title: sanitize(v.title, 100) || `YouTube (${v.id})`,
+                  })), client.username);
+                  broadcastToRoom(room.id, {
+                    type: 'yt_queue_update',
+                    queue: room.queue,
+                    username: client.username,
+                  });
+                }
+                addSystemMessage(room, `${client.username} loaded playlist "${pl.title}" (${pl.videos.length} videos) 🎬`);
+              }
+            } catch (err) {
+              console.warn('[WS] Playlist change_video failed:', err.message);
+            }
+            return;
+          }
+
           const cleanVid = sanitize(videoId, 64);
           if (!cleanVid) return;
           room.ytState.videoId = cleanVid;
@@ -1108,6 +1216,29 @@ wss.on('connection', (ws, req) => {
             username: client.username,
           }, ws);
         } else if (action === 'queue_add') {
+          const plId = msg.playlistId ? sanitize(msg.playlistId, 128) : extractPlaylistId(msg.url || videoId || '');
+          if (plId) {
+            try {
+              const pl = await fetchYouTubePlaylist(plId, 100);
+              if (pl.videos.length > 0) {
+                const addedItems = enqueuePlaylistVideos(room, pl.videos.map(v => ({
+                  videoId: v.id,
+                  title: sanitize(v.title, 100) || `YouTube (${v.id})`,
+                })), client.username);
+                broadcastToRoom(room.id, {
+                  type: 'yt_queue_update',
+                  queue: room.queue,
+                  addedItem: addedItems[0],
+                  username: client.username,
+                });
+                addSystemMessage(room, `${client.username} added playlist "${pl.title}" (${addedItems.length} videos) to queue 📋`);
+              }
+            } catch (err) {
+              console.warn('[WS] Playlist queue_add failed:', err.message);
+            }
+            return;
+          }
+
           const cleanVid = sanitize(videoId, 64);
           if (!cleanVid) return;
           if (!room.queue) room.queue = [];
