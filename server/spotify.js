@@ -147,34 +147,75 @@ async function matchTrackOnYouTube(track) {
 }
 
 /**
- * Resolves a Spotify track, album, or playlist URL into playable YouTube matches.
- * Unavailable or unmatched tracks are automatically skipped.
+ * Resolves a list of Spotify tracks into YouTube matches in small concurrent batches,
+ * invoking `onBatch(batchVideos, batchSkipped)` as each batch completes.
  */
-export async function resolveSpotifyToYouTube(input, { maxTracks = 50 } = {}) {
+export async function resolveSpotifyTracksBatch(tracks, coverUrl = null, onBatch = null) {
+  const CONCURRENCY = 6;
+  const allVideos = [];
+  let totalSkipped = 0;
+
+  for (let i = 0; i < tracks.length; i += CONCURRENCY) {
+    const batch = tracks.slice(i, i + CONCURRENCY);
+    const settled = await Promise.allSettled(batch.map(t => matchTrackOnYouTube(t)));
+    const batchVideos = [];
+    let batchSkipped = 0;
+
+    for (const res of settled) {
+      if (res.status === 'fulfilled' && res.value) {
+        const item = {
+          ...res.value,
+          coverUrl: coverUrl || `https://img.youtube.com/vi/${res.value.videoId}/mqdefault.jpg`,
+        };
+        batchVideos.push(item);
+        allVideos.push(item);
+      } else {
+        batchSkipped++;
+        totalSkipped++;
+      }
+    }
+
+    if (onBatch) {
+      await onBatch(batchVideos, batchSkipped);
+    }
+  }
+
+  return { videos: allVideos, skippedCount: totalSkipped };
+}
+
+/**
+ * Resolves a Spotify track, album, or playlist URL into playable YouTube matches.
+ * When `immediateCount` is set (e.g. for fast HTTP API responses), resolves only
+ * the first `immediateCount` tracks synchronously and returns `remainingTracks`
+ * so the caller can stream the rest into the room queue in the background.
+ */
+export async function resolveSpotifyToYouTube(input, { maxTracks = 100, immediateCount = null } = {}) {
   const info = typeof input === 'string' ? extractSpotifyInfo(input) : input;
   if (!info) return null;
 
   const entity = await fetchSpotifyEntity(info.type, info.id);
   const sliced = entity.tracks.slice(0, maxTracks);
-  const videos = [];
-  let skippedCount = Math.max(0, entity.tracks.length - sliced.length);
+  const capNoteSkipped = Math.max(0, entity.tracks.length - sliced.length);
 
-  // Resolve in small concurrent batches to stay fast and Render-friendly
-  const CONCURRENCY = 6;
-  for (let i = 0; i < sliced.length; i += CONCURRENCY) {
-    const batch = sliced.slice(i, i + CONCURRENCY);
-    const settled = await Promise.allSettled(batch.map(t => matchTrackOnYouTube(t)));
-    for (const res of settled) {
-      if (res.status === 'fulfilled' && res.value) {
-        videos.push({
-          ...res.value,
-          coverUrl: entity.coverUrl || `https://img.youtube.com/vi/${res.value.videoId}/mqdefault.jpg`,
-        });
-      } else {
-        skippedCount++;
-      }
-    }
+  if (immediateCount && sliced.length > immediateCount) {
+    const firstSlice = sliced.slice(0, immediateCount);
+    const remainingTracks = sliced.slice(immediateCount);
+    const firstBatch = await resolveSpotifyTracksBatch(firstSlice, entity.coverUrl);
+
+    return {
+      isSpotify: true,
+      isPlaylist: info.type !== 'track',
+      spotifyType: info.type,
+      playlistTitle: entity.title,
+      coverUrl: entity.coverUrl,
+      totalCount: entity.tracks.length,
+      skippedCount: firstBatch.skippedCount + capNoteSkipped,
+      videos: firstBatch.videos,
+      remainingTracks,
+    };
   }
+
+  const fullBatch = await resolveSpotifyTracksBatch(sliced, entity.coverUrl);
 
   return {
     isSpotify: true,
@@ -183,7 +224,8 @@ export async function resolveSpotifyToYouTube(input, { maxTracks = 50 } = {}) {
     playlistTitle: entity.title,
     coverUrl: entity.coverUrl,
     totalCount: entity.tracks.length,
-    skippedCount,
-    videos,
+    skippedCount: fullBatch.skippedCount + capNoteSkipped,
+    videos: fullBatch.videos,
+    remainingTracks: [],
   };
 }

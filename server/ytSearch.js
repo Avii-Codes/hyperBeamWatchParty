@@ -36,12 +36,16 @@ export async function searchYouTube(query, limit = 8) {
   if (cached) return cached;
 
   const url = `https://www.youtube.com/results?search_query=${encodeURIComponent(cleanQ)}`;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 10000);
   const res = await fetch(url, {
+    signal: controller.signal,
     headers: {
       'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
       'Accept-Language': 'en-US,en;q=0.9',
     },
   });
+  clearTimeout(timeout);
 
   if (!res.ok) {
     throw new Error(`YouTube search failed with status ${res.status}`);
@@ -198,12 +202,16 @@ export async function fetchYouTubePlaylist(playlistId, limit = 100) {
   if (cached) return cached;
 
   const url = `https://www.youtube.com/playlist?list=${encodeURIComponent(cleanListId)}`;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 10000);
   const res = await fetch(url, {
+    signal: controller.signal,
     headers: {
       'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
       'Accept-Language': 'en-US,en;q=0.9',
     },
   });
+  clearTimeout(timeout);
 
   if (!res.ok) {
     throw new Error(`YouTube playlist fetch failed with status ${res.status}`);

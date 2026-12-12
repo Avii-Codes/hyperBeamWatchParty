@@ -997,6 +997,36 @@ async function initRoom(roomId) {
     return `${m}:${sStr}`;
   }
 
+  function updateMediaSession() {
+    if (!('mediaSession' in navigator)) return;
+    try {
+      const yt = currentRoom?.ytState || {};
+      const videoData = ytPlayer?.getVideoData ? ytPlayer.getVideoData() : null;
+      const title = yt.title || videoData?.title || 'WatchBeam';
+      const artworkUrl = yt.coverUrl || (yt.videoId ? `https://img.youtube.com/vi/${yt.videoId}/hqdefault.jpg` : '');
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title,
+        artist: yt.sourceType === 'spotify' ? 'Spotify → WatchBeam' : (currentRoom?.name || 'WatchBeam'),
+        artwork: artworkUrl ? [{ src: artworkUrl, sizes: '480x360', type: 'image/jpeg' }] : [],
+      });
+      navigator.mediaSession.setActionHandler('play', () => {
+        const t = ytPlayer?.getCurrentTime ? ytPlayer.getCurrentTime() : 0;
+        ytPlayer?.playVideo?.();
+        roomSocket?.ytAction('play', { time: t });
+      });
+      navigator.mediaSession.setActionHandler('pause', () => {
+        const t = ytPlayer?.getCurrentTime ? ytPlayer.getCurrentTime() : 0;
+        ytPlayer?.pauseVideo?.();
+        roomSocket?.ytAction('pause', { time: t });
+      });
+      navigator.mediaSession.setActionHandler('nexttrack', () => {
+        if (currentRoom?.queue?.length > 0) roomSocket?.ytAction('queue_play_next');
+      });
+      navigator.mediaSession.setActionHandler('seekbackward', () => seekRelative(-5));
+      navigator.mediaSession.setActionHandler('seekforward', () => seekRelative(5));
+    } catch {}
+  }
+
   function isLiveStream() {
     try {
       if (ytPlayer?.getVideoData?.()?.isLive) return true;
@@ -1438,8 +1468,22 @@ async function initRoom(roomId) {
     }
   }
 
+  let lastHiddenAt = 0;
+
+  function onRoomVisibilityChange() {
+    if (document.hidden) {
+      lastHiddenAt = Date.now();
+    } else if (currentRoom?.source === 'youtube') {
+      // Returned from another app (e.g. Discord -> Chrome): re-sync without pausing the room
+      isApplyingRemoteSync = true;
+      roomSocket?.send({ type: 'sync_request' });
+      setTimeout(() => { isApplyingRemoteSync = false; }, 1600);
+    }
+  }
+
   document.addEventListener('fullscreenchange', onFullscreenChange);
   document.addEventListener('webkitfullscreenchange', onFullscreenChange);
+  document.addEventListener('visibilitychange', onRoomVisibilityChange);
 
   function cleanupRoomListeners() {
     cleanupVisualViewport?.();
@@ -1448,6 +1492,7 @@ async function initRoom(roomId) {
     document.body.classList.remove('in-room');
     document.removeEventListener('fullscreenchange', onFullscreenChange);
     document.removeEventListener('webkitfullscreenchange', onFullscreenChange);
+    document.removeEventListener('visibilitychange', onRoomVisibilityChange);
     window.removeEventListener('resize', onWindowResize);
     view?.removeEventListener('mousemove', resetFsInactivity);
     view?.removeEventListener('pointerdown', resetFsInactivity);
@@ -2311,8 +2356,13 @@ async function initRoom(roomId) {
           if (state === YT.PlayerState.PLAYING) {
             updatePlayPauseIcon(true);
             renderEmbeddedQueue();
+            updateMediaSession();
             if (!isApplyingRemoteSync) roomSocket?.ytAction('play', { time: curTime });
           } else if (state === YT.PlayerState.PAUSED) {
+            // Never broadcast a pause caused by browser backgrounding/app-switching (e.g. Chrome -> Discord)
+            if (document.hidden || (Date.now() - lastHiddenAt < 2500)) {
+              return;
+            }
             updatePlayPauseIcon(false);
             renderEmbeddedQueue();
             if (!isApplyingRemoteSync) roomSocket?.ytAction('pause', { time: curTime });
@@ -2338,6 +2388,36 @@ async function initRoom(roomId) {
         },
       },
     });
+  }
+
+  function updateMediaSession() {
+    if (!('mediaSession' in navigator)) return;
+    try {
+      const yt = currentRoom?.ytState || {};
+      const videoData = ytPlayer?.getVideoData ? ytPlayer.getVideoData() : null;
+      const title = yt.title || videoData?.title || 'WatchBeam';
+      const artworkUrl = yt.coverUrl || (yt.videoId ? `https://img.youtube.com/vi/${yt.videoId}/hqdefault.jpg` : '');
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title,
+        artist: yt.sourceType === 'spotify' ? 'Spotify → WatchBeam' : (currentRoom?.name || 'WatchBeam'),
+        artwork: artworkUrl ? [{ src: artworkUrl, sizes: '480x360', type: 'image/jpeg' }] : [],
+      });
+      navigator.mediaSession.setActionHandler('play', () => {
+        const t = ytPlayer?.getCurrentTime ? ytPlayer.getCurrentTime() : 0;
+        ytPlayer?.playVideo?.();
+        roomSocket?.ytAction('play', { time: t });
+      });
+      navigator.mediaSession.setActionHandler('pause', () => {
+        const t = ytPlayer?.getCurrentTime ? ytPlayer.getCurrentTime() : 0;
+        ytPlayer?.pauseVideo?.();
+        roomSocket?.ytAction('pause', { time: t });
+      });
+      navigator.mediaSession.setActionHandler('nexttrack', () => {
+        if (currentRoom?.queue?.length > 0) roomSocket?.ytAction('queue_play_next');
+      });
+      navigator.mediaSession.setActionHandler('seekbackward', () => seekRelative(-5));
+      navigator.mediaSession.setActionHandler('seekforward', () => seekRelative(5));
+    } catch {}
   }
 
   function isLiveStream() {
@@ -2625,6 +2705,28 @@ async function initRoom(roomId) {
         }
       },
       onYtSync,
+      onSyncState: (msg) => {
+        if (!ytPlayer || !ytPlayerReady || !msg?.ytState || currentRoom?.source !== 'youtube') return;
+        isApplyingRemoteSync = true;
+        const { videoId, time, isPlaying } = msg.ytState;
+        const curVid = ytPlayer.getVideoData?.()?.video_id;
+        if (videoId && curVid && videoId !== curVid) {
+          loadYtVideo(videoId, time || 0, Boolean(isPlaying));
+        } else {
+          const localTime = ytPlayer.getCurrentTime ? ytPlayer.getCurrentTime() : 0;
+          if (typeof time === 'number' && Math.abs(localTime - time) > 2.0) {
+            ytPlayer.seekTo(time, true);
+          }
+          if (isPlaying) {
+            ytPlayer.playVideo();
+            updatePlayPauseIcon(true);
+          } else {
+            ytPlayer.pauseVideo();
+            updatePlayPauseIcon(false);
+          }
+        }
+        setTimeout(() => { isApplyingRemoteSync = false; }, 1400);
+      },
       onQueueUpdate: () => {
         updateQueueBadge();
         renderEmbeddedQueue();
@@ -2663,6 +2765,9 @@ function connectSocket(roomId, extraHandlers = {}, roomAuth = {}) {
     },
     yt_sync: (msg) => {
       extraHandlers.onYtSync?.(msg);
+    },
+    yt_sync_state: (msg) => {
+      extraHandlers.onSyncState?.(msg);
     },
     yt_queue_update: (msg) => {
       if (currentRoom) {

@@ -8,7 +8,7 @@ import { existsSync } from 'fs';
 import { createHash, randomBytes } from 'crypto';
 import 'dotenv/config';
 import { searchYouTube, getSuggestions, fetchVideoTitle, extractPlaylistId, fetchYouTubePlaylist } from './ytSearch.js';
-import { extractSpotifyInfo, resolveSpotifyToYouTube } from './spotify.js';
+import { extractSpotifyInfo, resolveSpotifyToYouTube, resolveSpotifyTracksBatch } from './spotify.js';
 import { isCommandOrAiTrigger, handleAiCommand } from './aiAgent.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -277,15 +277,15 @@ async function resolveVideoInput({ videoId, youtubeUrl, url, query, title }) {
   };
 }
 
-async function resolveMediaInput({ playlistId, playlistUrl, spotifyUrl, videoId, youtubeUrl, url, query, title }) {
+async function resolveMediaInput({ playlistId, playlistUrl, spotifyUrl, videoId, youtubeUrl, url, query, title, immediateCount = 3 }) {
   const rawCandidate = spotifyUrl || playlistUrl || youtubeUrl || url || query || videoId || '';
 
   // 1. Check Spotify link/URI (track, album, or playlist) -> resolve to YouTube audio
   const spInfo = extractSpotifyInfo(rawCandidate);
   if (spInfo) {
     try {
-      const sp = await resolveSpotifyToYouTube(spInfo, { maxTracks: 50 });
-      if (sp && sp.videos.length > 0) {
+      const sp = await resolveSpotifyToYouTube(spInfo, { maxTracks: 100, immediateCount });
+      if (sp && (sp.videos.length > 0 || (sp.remainingTracks && sp.remainingTracks.length > 0))) {
         return {
           isSpotify: true,
           isPlaylist: sp.isPlaylist,
@@ -293,6 +293,7 @@ async function resolveMediaInput({ playlistId, playlistUrl, spotifyUrl, videoId,
           playlistTitle: sp.playlistTitle,
           coverUrl: sp.coverUrl,
           skippedCount: sp.skippedCount || 0,
+          remainingTracks: sp.remainingTracks || [],
           videos: sp.videos.map(v => ({
             videoId: v.videoId,
             title: sanitize(v.title, 100) || `YouTube (${v.videoId})`,
@@ -306,11 +307,12 @@ async function resolveMediaInput({ playlistId, playlistUrl, spotifyUrl, videoId,
         isPlaylist: spInfo.type !== 'track',
         playlistTitle: sp?.playlistTitle || 'Spotify',
         skippedCount: sp?.skippedCount || 0,
+        remainingTracks: [],
         videos: [],
       };
     } catch (err) {
       console.warn('[API] resolveMediaInput Spotify fetch failed:', err.message);
-      return { isSpotify: true, isPlaylist: spInfo.type !== 'track', videos: [], error: err.message };
+      return { isSpotify: true, isPlaylist: spInfo.type !== 'track', remainingTracks: [], videos: [], error: err.message };
     }
   }
 
@@ -375,6 +377,35 @@ function enqueuePlaylistVideos(room, videos, addedBy) {
   }));
   room.queue.push(...addedItems);
   return addedItems;
+}
+
+function scheduleRemainingSpotifyResolution(room, resolved, actor = 'API') {
+  if (!resolved?.remainingTracks || resolved.remainingTracks.length === 0) return;
+  const remaining = resolved.remainingTracks;
+  const coverUrl = resolved.coverUrl || null;
+  const plTitle = resolved.playlistTitle || 'Spotify Playlist';
+
+  resolveSpotifyTracksBatch(remaining, coverUrl, async (batchVideos) => {
+    if (!rooms.has(room.id) || batchVideos.length === 0) return;
+    enqueuePlaylistVideos(room, batchVideos.map(v => ({
+      videoId: v.videoId,
+      title: sanitize(v.title, 100) || `YouTube (${v.videoId})`,
+      sourceType: 'spotify',
+      coverUrl: v.coverUrl || coverUrl,
+    })), actor);
+    broadcastToRoom(room.id, {
+      type: 'yt_queue_update',
+      queue: room.queue,
+      username: actor,
+    });
+  }).then(({ videos, skippedCount }) => {
+    if (!rooms.has(room.id)) return;
+    if (skippedCount > 0) {
+      addSystemMessage(room, `Finished loading "${plTitle}" (+${videos.length} tracks, ${skippedCount} unavailable skipped) 🎵`);
+    }
+  }).catch(err => {
+    console.warn('[SpotifyBg] Background playlist resolution error:', err.message);
+  });
 }
 
 // ─── REST API ─────────────────────────────────────────────────────────────────
@@ -545,6 +576,7 @@ app.post('/api/rooms', async (req, res) => {
   }
 
   rooms.set(roomId, room);
+  scheduleRemainingSpotifyResolution(room, resolvedMedia, creator || 'API');
   const publicUrl = buildRoomUrl(req, roomId);
   const inviteUrl = inviteToken ? buildRoomUrl(req, roomId, inviteToken) : publicUrl;
   const link = isPrivate ? inviteUrl : publicUrl;
@@ -720,10 +752,13 @@ app.post('/api/rooms/:id/queue', async (req, res) => {
 
   const skipNote = resolved.skippedCount ? ` (${resolved.skippedCount} unavailable skipped)` : '';
   if (resolved.isPlaylist) {
-    addSystemMessage(room, `${addedBy} added ${resolved.isSpotify ? 'Spotify ' : ''}playlist "${resolved.playlistTitle}" (${addedItems.length} tracks${skipNote}) to queue 📋`);
+    const pendingNote = resolved.remainingTracks?.length ? ` + loading ${resolved.remainingTracks.length} more` : '';
+    addSystemMessage(room, `${addedBy} added ${resolved.isSpotify ? 'Spotify ' : ''}playlist "${resolved.playlistTitle}" (${addedItems.length} tracks${pendingNote}${skipNote}) to queue 📋`);
   } else {
     addSystemMessage(room, `${addedBy} added "${addedItems[0].title}" to queue 📋`);
   }
+
+  scheduleRemainingSpotifyResolution(room, resolved, addedBy);
 
   res.status(201).json({
     success: true,
@@ -731,6 +766,7 @@ app.post('/api/rooms/:id/queue', async (req, res) => {
     isSpotify: Boolean(resolved.isSpotify),
     playlistTitle: resolved.playlistTitle || null,
     addedCount: addedItems.length,
+    pendingTracks: resolved.remainingTracks?.length || 0,
     skippedCount: resolved.skippedCount || 0,
     addedItem: formatQueueItem(addedItems[0]),
     addedItems: addedItems.map(formatQueueItem),
@@ -940,14 +976,18 @@ app.post('/api/rooms/:id/playback', async (req, res) => {
     });
 
     const skipNote = resolved.skippedCount ? ` (${resolved.skippedCount} unavailable skipped)` : '';
-    if (resolved.isPlaylist && resolved.videos.length > 1) {
-      enqueuePlaylistVideos(room, resolved.videos.slice(1), actor);
+    if (resolved.isPlaylist && (resolved.videos.length > 1 || resolved.remainingTracks?.length)) {
+      if (resolved.videos.length > 1) {
+        enqueuePlaylistVideos(room, resolved.videos.slice(1), actor);
+      }
       broadcastToRoom(room.id, {
         type: 'yt_queue_update',
         queue: room.queue,
         username: actor,
       });
-      addSystemMessage(room, `${actor} loaded ${resolved.isSpotify ? 'Spotify ' : ''}playlist "${resolved.playlistTitle}" (${resolved.videos.length} tracks${skipNote}) 🎬`);
+      scheduleRemainingSpotifyResolution(room, resolved, actor);
+      const pendingNote = resolved.remainingTracks?.length ? ` + loading ${resolved.remainingTracks.length} more` : '';
+      addSystemMessage(room, `${actor} loaded ${resolved.isSpotify ? 'Spotify ' : ''}playlist "${resolved.playlistTitle}" (${resolved.videos.length} tracks${pendingNote}${skipNote}) 🎬`);
     } else {
       addSystemMessage(room, `${actor} loaded "${first.title}" 🎬`);
     }
@@ -1314,13 +1354,16 @@ wss.on('connection', (ws, req) => {
                 username: client.username,
               });
 
-              if (resolved.isPlaylist && resolved.videos.length > 1) {
-                enqueuePlaylistVideos(room, resolved.videos.slice(1), client.username);
+              if (resolved.isPlaylist && (resolved.videos.length > 1 || resolved.remainingTracks?.length)) {
+                if (resolved.videos.length > 1) {
+                  enqueuePlaylistVideos(room, resolved.videos.slice(1), client.username);
+                }
                 broadcastToRoom(room.id, {
                   type: 'yt_queue_update',
                   queue: room.queue,
                   username: client.username,
                 });
+                scheduleRemainingSpotifyResolution(room, resolved, client.username);
               }
               const skipNote = resolved.skippedCount ? ` (${resolved.skippedCount} unavailable skipped)` : '';
               if (resolved.isPlaylist) {
@@ -1402,6 +1445,7 @@ wss.on('connection', (ws, req) => {
                 addedItem: addedItems[0],
                 username: client.username,
               });
+              scheduleRemainingSpotifyResolution(room, resolved, client.username);
               const skipNote = resolved.skippedCount ? ` (${resolved.skippedCount} unavailable skipped)` : '';
               if (resolved.isPlaylist) {
                 addSystemMessage(room, `${client.username} added ${resolved.isSpotify ? 'Spotify ' : ''}playlist "${resolved.playlistTitle}" (${addedItems.length} tracks${skipNote}) to queue 📋`);
@@ -1506,6 +1550,18 @@ wss.on('connection', (ws, req) => {
           });
           addSystemMessage(room, `${client.username} cleared the video queue 🧹`);
         }
+        break;
+      }
+
+      case 'sync_request': {
+        if (!client.roomId) return;
+        const room = rooms.get(client.roomId);
+        if (!room) return;
+        ws.send(JSON.stringify({
+          type: 'yt_sync_state',
+          ytState: getCalculatedYtState(room),
+          playbackMode: room.playbackMode || 'video',
+        }));
         break;
       }
 
